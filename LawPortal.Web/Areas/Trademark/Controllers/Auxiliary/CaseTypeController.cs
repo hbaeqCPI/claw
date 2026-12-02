@@ -97,6 +97,14 @@ namespace LawPortal.Web.Areas.Trademark.Controllers
                     {
                     caseTypes = Helpers.QueryHelper.ApplySystemsFilter(caseTypes, mainSearchFilters, a => a.Systems);
                     }
+                    // Lock Record: Yes = locked; No = not locked (false or never set). Handled here because the column is bool?.
+                    var lockFilter = mainSearchFilters.FirstOrDefault(f => f.Property == "LockTmkRecord");
+                    if (lockFilter != null)
+                    {
+                        mainSearchFilters.Remove(lockFilter);
+                        if (bool.TryParse(lockFilter.Value, out var locked))
+                            caseTypes = locked ? caseTypes.Where(c => c.LockTmkRecord == true) : caseTypes.Where(c => c.LockTmkRecord != true);
+                    }
                 }
                 caseTypes = _viewModelService.AddCriteria(caseTypes, mainSearchFilters);
 

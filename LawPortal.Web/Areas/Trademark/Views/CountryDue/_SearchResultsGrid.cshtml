@@ -19,6 +19,8 @@
                     columns.Bound(m => m.Dy).Width(80);
                     columns.Bound(m => m.Indicator).Width(150);
                     columns.Bound(m => m.Systems).Width(200);
+                    columns.Bound(m => m.DateCreated).Title("Created Date").Format("{0:dd-MMM-yyyy}").Width(130);
+                    columns.Bound(m => m.LastUpdate).Title("Last Updated Date").Format("{0:dd-MMM-yyyy}").Width(150);
                 })
                 .ToolBar(tools => tools.ClientTemplate(Model.ToolbarTemplate(Url.Action("Add", new { fromSearch = true }), Localizer["Add"], Localizer["Export to Excel"])))
                 .AutoBind(false)

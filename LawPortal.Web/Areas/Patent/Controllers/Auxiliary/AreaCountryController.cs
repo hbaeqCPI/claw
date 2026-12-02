@@ -271,7 +271,8 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                 .Select(c => new { c.Country, c.CountryName })
                 .OrderBy(c => c.Country)
                 .ToListAsync();
-            return Json(countries);
+            // Country rows are split per Systems (e.g. YD appears twice) - list each code once
+            return Json(countries.GroupBy(c => c.Country).Select(g => g.First()).ToList());
         }
 
         [HttpGet]

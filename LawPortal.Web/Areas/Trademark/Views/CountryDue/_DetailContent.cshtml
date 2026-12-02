@@ -61,6 +61,13 @@
         @* Top flags row — all checkboxes pushed to the right edge.
            Trademark has no Multiple Based On checkbox. *@
         <div class="form-row align-items-end">
+            <div class="col-md-3">
+                <div class="form-group float-label">
+                    <label for="CPIPermanentIDDisplay">@Localizer["CPI Permanent ID"]</label>
+                    @* Display only - assigned by the server on insert, never posted back *@
+                    <input type="text" id="CPIPermanentIDDisplay" class="form-control form-control-sm" value="@(addMode || !(Model.CPIPermanentID > 0) ? "" : Model.CPIPermanentID.ToString())" placeholder="@(addMode ? Localizer["Assigned on save"].ToString() : "")" readonly />
+                </div>
+            </div>
             <div class="col-md-auto ml-md-auto d-flex align-items-center pb-2">
                 <div class="form-check mt-2">
                     <input type="checkbox" class="k-checkbox" asp-for="CPIAction" disabled="@(isReadOnly ? "disabled" : null)" />
@@ -79,14 +86,59 @@
             <div class="col-md-6">
                 <div class="form-group float-label">
                     <label asp-for="ActionDue"></label>
-                    <input type="text" class="form-control form-control-sm" asp-for="ActionDue" asp-is-readonly="@isReadOnly" />
+                    @if (isReadOnly)
+                    {
+                        <input type="text" class="form-control form-control-sm" asp-for="ActionDue" readonly />
+                    }
+                    else
+                    {
+                        @* Combo box: picks from Action Dues already used on Country Due, but free text is allowed for a new one *@
+                        @await Component.InvokeAsync("ComboBox", new
+                        {
+                            name = "ActionDue",
+                            controller = "CountryDue",
+                            area = "Trademark",
+                            action = "GetPicklistData",
+                            textProperty = "ActionDue",
+                            defaultValue = Model.ActionDue,
+                            valuePrimitive = true,
+                            filterType = (int)FilterType.Contains,
+                            required = true,
+                            validationMessage = "The Action Due field is required."
+                        })
+                    }
                     <span asp-validation-for="ActionDue"></span>
                 </div>
             </div>
             <div class="col-md-6">
                 <div class="form-group float-label">
                     <label asp-for="ActionType"></label>
-                    <input type="text" class="form-control form-control-sm" asp-for="ActionType" asp-is-readonly="@isReadOnly" asp-is-autofocus="@addMode" />
+                    @if (isReadOnly)
+                    {
+                        <input type="text" class="form-control form-control-sm" asp-for="ActionType" readonly />
+                    }
+                    else
+                    {
+                        @* Combo box: picks from the Action Type table, but free text is allowed for a new one *@
+                        @await Component.InvokeAsync("ComboBox", new
+                        {
+                            name = "ActionType",
+                            controller = "ActionType",
+                            area = "Trademark",
+                            action = "GetPicklistData",
+                            textProperty = "ActionType",
+                            defaultValue = Model.ActionType,
+                            valuePrimitive = true,
+                            filterType = (int)FilterType.Contains,
+                            required = true,
+                            validationMessage = "The Action Type field is required.",
+                            // Magnifying glass: ActionType.DetailLink(actionType, country) opens the matching
+                            // Action Type, or the Add screen pre-filled when it doesn't exist yet.
+                            showLinkButton = true,
+                            linkParamName = "actionType",
+                            linkButtonData = "function() { return tmkCountryDuePage.getCountry(); }"
+                        })
+                    }
                     <span asp-validation-for="ActionType"></span>
                 </div>
             </div>
@@ -171,7 +223,7 @@
                     }
                     else
                     {
-                        <input type="number" class="form-control form-control-sm" name="Dy" id="Dy" value="@Model.Dy" min="-31" max="31" style="width: 100%" />
+                        <input type="number" class="form-control form-control-sm" name="Dy" id="Dy" value="@Model.Dy" min="-500" max="500" style="width: 100%" />
                         <span asp-validation-for="Dy"></span>
                     }
                 </div>
@@ -305,7 +357,8 @@
     // Used by the FollowupAction ComboBox to scope the follow-up list to the
     // currently-selected Country (matches the popup's tmkCountryLawPage.getCountry).
     tmkCountryDuePage.getCountry = function() {
-        return { country: $("#Country").val() || "" };
+        // The Country combo box id is Country_<pageId>, not #Country - take the last match (appended pages repeat ids)
+        return { country: $("input[name=Country]").last().val() || "" };
     };
 </script>
 

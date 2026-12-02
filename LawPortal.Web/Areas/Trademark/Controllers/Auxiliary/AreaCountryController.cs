@@ -61,6 +61,8 @@ namespace LawPortal.Web.Areas.Trademark.Controllers
                     data = Helpers.QueryHelper.ApplySystemsFilter(data, mainSearchFilters, a => a.Systems);
                 }
             }
+            // Apply the Area / Country criteria (previously only the Systems filter was applied, so they were ignored)
+            data = data.BuildCriteria(mainSearchFilters);
 
             var result = await data.ToNavigableDataSourceResultAsync(request, "areaCode:Area", "country:Country", "systems:Systems");
             return Json(result);

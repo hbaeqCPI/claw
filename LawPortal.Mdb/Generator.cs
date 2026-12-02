@@ -101,6 +101,17 @@ public class MdbGenerator
     private static readonly HashSet<string> AliasColumns =
         new(StringComparer.OrdinalIgnoreCase) { "UserID", "CreatedBy", "UpdatedBy" };
 
+    // Audit-date columns shipped as a plain date (time stripped) in every MDB table.
+    private static readonly HashSet<string> DateOnlyColumns =
+        new(StringComparer.OrdinalIgnoreCase) { "LastUpdate", "DateCreated" };
+
+    // tblPatCountryLawUpdate / tblTmkCountryLawUpdate carry the law update's Year + Quarter.
+    // The SQL table holds one hand-maintained row, so the MDB always got whatever quarter that
+    // row last said; the generated MDB is now stamped with the current year and quarter
+    // (taken from the clock at generation time - nothing is hardcoded or read from that row).
+    private static bool IsCountryLawUpdateTable(string tableName) =>
+        tableName.EndsWith("CountryLawUpdate", StringComparison.OrdinalIgnoreCase);
+
     // ActionType / ActionParameter are intentionally NOT exported to the MDB.
     // They are "Manual Updates" — applied by hand at the customer site, never
     // auto-imported — and their quarterly change history is tracked via the
@@ -166,6 +177,15 @@ public class MdbGenerator
         ["tblTmkCaseType"] = new(StringComparer.OrdinalIgnoreCase) { "CaseType", "Description" }
     };
 
+    // R4 overrides of the whitelist: the R4 Trademark MDB also ships the audit columns
+    // (matches the R4 TmkLaw9.mdb layout). SQL has no CreatedBy on tblTmkCaseType;
+    // DateCreated is its creation stamp. Names not present in SQL are simply skipped.
+    private static readonly Dictionary<string, HashSet<string>> R4TableColumnWhitelist = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["tblTmkCaseType"] = new(StringComparer.OrdinalIgnoreCase)
+            { "CaseType", "Description", "UserID", "CreatedBy", "DateCreated", "LastUpdate" }
+    };
+
     // Columns that only exist for PatR10v2.2 — excluded from all other systems
     private static readonly Dictionary<string, HashSet<string>> PatR10OnlyColumns = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -175,6 +195,13 @@ public class MdbGenerator
 
     private static bool IsPatR10System(string systemType) =>
         systemType.Equals("PatR10v2.2", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsR4(string systemType) =>
+        systemType.Equals("R4", StringComparison.OrdinalIgnoreCase);
+
+    // R4 MDBs are named YYYY_Q#_Pat / YYYY_Q#_Tmk (e.g. 2026_Q4_Pat.mdb).
+    private static string GetR4MdbBaseName(string year, string qNum, bool isPat) =>
+        $"{year}_Q{qNum}_{(isPat ? "Pat" : "Tmk")}";
 
     private static string GetPatMdbBaseName(string systemType, string prefix)
     {
@@ -216,28 +243,33 @@ public class MdbGenerator
         var yr = _config.Year > 0 ? _config.Year.ToString() : "0000";
         var prefix = $"{yr}_{qNum}";
 
+        // CountryLawUpdate Year/Quarter: the current calendar year and quarter
+        var today = DateTime.Today;
+        var lawUpdateYear = today.Year.ToString();
+        var lawUpdateQuarter = ((today.Month - 1) / 3 + 1).ToString();
+
         if (_config.GeneratePatent)
         {
-            var baseName = GetPatMdbBaseName(systemType, prefix);
+            var baseName = IsR4(systemType) ? GetR4MdbBaseName(yr, qNum, true) : GetPatMdbBaseName(systemType, prefix);
             var path = Path.Combine(_config.OutputFolder, $"{baseName}.mdb");
             if (File.Exists(path)) File.Delete(path);
-            await GenerateMdb(path, GetPatentTables(systemType), selectedSystems, systemType);
+            await GenerateMdb(path, GetPatentTables(systemType), selectedSystems, systemType, lawUpdateYear, lawUpdateQuarter);
             generatedFiles.Add(path);
         }
 
         if (_config.GenerateTrademark)
         {
-            var baseName = GetTmkMdbBaseName(systemType, prefix);
+            var baseName = IsR4(systemType) ? GetR4MdbBaseName(yr, qNum, false) : GetTmkMdbBaseName(systemType, prefix);
             var path = Path.Combine(_config.OutputFolder, $"{baseName}.mdb");
             if (File.Exists(path)) File.Delete(path);
-            await GenerateMdb(path, GetTrademarkTables(systemType), selectedSystems, systemType);
+            await GenerateMdb(path, GetTrademarkTables(systemType), selectedSystems, systemType, lawUpdateYear, lawUpdateQuarter);
             generatedFiles.Add(path);
         }
 
         return generatedFiles;
     }
 
-    private async Task GenerateMdb(string mdbPath, string[] tables, HashSet<string> selectedSystems, string systemType = "")
+    private async Task GenerateMdb(string mdbPath, string[] tables, HashSet<string> selectedSystems, string systemType, string year, string qNum)
     {
         if (!File.Exists(_config.TemplatePath))
             throw new FileNotFoundException($"Blank Access template not found at: {_config.TemplatePath}");
@@ -283,7 +315,8 @@ public class MdbGenerator
                     !c.Name.Equals("InternalRemarks", StringComparison.OrdinalIgnoreCase)).ToList();
 
                 // Apply per-table column whitelist if defined
-                if (TableColumnWhitelist.TryGetValue(tableName, out var whitelist))
+                if ((IsR4(systemType) && R4TableColumnWhitelist.TryGetValue(tableName, out var whitelist))
+                    || TableColumnWhitelist.TryGetValue(tableName, out whitelist))
                     exportColumns = exportColumns.Where(c => whitelist.Contains(c.Name)).ToList();
 
                 // Exclude PatR10v2.2-only columns for all other systems
@@ -303,12 +336,18 @@ public class MdbGenerator
 
                 var systemsOrdinal = hasSystemsColumn ? reader.GetOrdinal("Systems") : -1;
                 int rowCount = 0;
+                var isLawUpdateTable = IsCountryLawUpdateTable(tableName);
 
                 while (await reader.ReadAsync())
                 {
+                    // CountryLawUpdate: exactly one row (whatever system it was tagged with),
+                    // stamped with this release's Year/Quarter below.
+                    if (isLawUpdateTable && rowCount > 0)
+                        break;
+
                     // Strict system filtering: only include records whose Systems field
                     // contains at least one of the selected systems
-                    if (hasSystemsColumn && selectedSystems.Any())
+                    if (!isLawUpdateTable && hasSystemsColumn && selectedSystems.Any())
                     {
                         var rowSystems = reader.IsDBNull(systemsOrdinal) ? "" : reader.GetString(systemsOrdinal);
                         if (string.IsNullOrWhiteSpace(rowSystems))
@@ -338,11 +377,16 @@ public class MdbGenerator
                             value = LawUpdateAlias;
                         }
 
+                        if (isLawUpdateTable)
+                            value = LawUpdateValue(exportColumns[i].Name, value, year, qNum);
+
                         // Fix DateTime millisecond precision - Access doesn't support sub-second precision
                         // and OleDb AddWithValue infers DBTimeStamp which causes "Data type mismatch"
                         if (value is DateTime dt)
                         {
-                            value = new DateTime(dt.Year, dt.Month, dt.Day, dt.Hour, dt.Minute, dt.Second);
+                            value = DateOnlyColumns.Contains(exportColumns[i].Name)
+                                ? dt.Date
+                                : new DateTime(dt.Year, dt.Month, dt.Day, dt.Hour, dt.Minute, dt.Second);
                         }
 
                         // Fix boolean values for Access BIT columns
@@ -357,6 +401,23 @@ public class MdbGenerator
                     rowCount++;
                 }
 
+                reader.Close();
+
+                // No row in SQL at all - still ship the Year/Quarter marker row
+                if (isLawUpdateTable && rowCount == 0)
+                {
+                    var insertSql = BuildInsertSql(tableName, exportColumns);
+                    using var insertCmd = new OleDbCommand(insertSql, oleConn);
+                    for (int i = 0; i < exportColumns.Count; i++)
+                    {
+                        var col = exportColumns[i].Name;
+                        object value = AliasColumns.Contains(col) ? LawUpdateAlias : LawUpdateValue(col, DBNull.Value, year, qNum);
+                        insertCmd.Parameters.AddWithValue($"@p{i}", value);
+                    }
+                    insertCmd.ExecuteNonQuery();
+                    rowCount++;
+                }
+
                 Console.Error.WriteLine($"Table {tableName}: {rowCount} rows exported.");
             }
             catch (Exception ex)
@@ -364,6 +425,14 @@ public class MdbGenerator
                 Console.Error.WriteLine($"Error exporting table {tableName}: {ex.Message}");
             }
         }
+    }
+
+    // Year/Quarter of the CountryLawUpdate row: the current year and quarter (see GenerateAsync).
+    private static object LawUpdateValue(string column, object value, string year, string qNum)
+    {
+        if (column.Equals("Year", StringComparison.OrdinalIgnoreCase)) return year;
+        if (column.Equals("Quarter", StringComparison.OrdinalIgnoreCase)) return qNum;
+        return value;
     }
 
     private async Task<List<ColumnInfo>> GetTableColumns(SqlConnection conn, string tableName)

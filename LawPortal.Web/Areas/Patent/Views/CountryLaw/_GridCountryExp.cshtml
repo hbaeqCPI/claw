@@ -5,7 +5,7 @@
     var permission = Model.Permission;
     var childLinkParam = $"{{country: '{Model.Country}', caseType: '{Model.CaseType}', systems: '{Model.Systems}'}}";
 
-    var basedOnOptions = typeof(BasedOnOption).GetPublicConstantValues<string>().OrderBy(o => o);
+    var basedOnOptions = typeof(BasedOnOption).GetPublicConstantValues<string>().Append("Parent/PCT").OrderBy(o => o);
 }
 
 @await Html.PartialAsync("_SystemsGridEditScript")

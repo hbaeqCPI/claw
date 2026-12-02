@@ -1386,8 +1386,9 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                 foreach (var doc in docs)
                 {
                     bool docIsPat = doc.DocName.Contains("Pat", StringComparison.OrdinalIgnoreCase);
+                    // Year/Quarter in brackets: MDBs from different quarters can share a name
                     if (docIsPat == isPat)
-                        results.Add(new { doc.DocId, Text = doc.DocName, ReleaseId = rel.ReleaseId });
+                        results.Add(new { doc.DocId, Text = $"{doc.DocName} ({rel.Year} {rel.Quarter})", ReleaseId = rel.ReleaseId });
                 }
             }
             return Json(results);
@@ -1405,7 +1406,7 @@ public async Task<IActionResult> GetMdbFiles(int releaseId)
 
             var docs = await _documentService.DocDocuments
                 .Where(d => d.FolderId == rootFolder.FolderId && d.DocFile != null && d.DocFile.FileExt == "mdb")
-                .Select(d => new { d.DocId, d.DocName, d.FileId, UserFileName = d.DocFile != null ? d.DocFile.UserFileName : "" })
+                .Select(d => new { d.DocId, d.DocName, d.FileId, UserFileName = d.DocFile != null ? d.DocFile.UserFileName : "", release.Year, release.Quarter })
                 .ToListAsync();
             return Json(docs);
         }
@@ -1445,6 +1446,27 @@ public async Task<IActionResult> GetMdbFiles(int releaseId)
                     env.WebRootPath,
                     HttpContext.RequestServices.GetRequiredService<Microsoft.Extensions.Logging.ILogger<LawPortal.Reports.Services.MdbComparisonService>>());
                 var diff = await comparisonService.CompareMdbFiles(currentMdbPath, compareMdbPath);
+
+                // Guard: if a core table has rows in the current MDB but none in the
+                // comparison MDB, every row would be reported as new (a multi-thousand
+                // page report). That means the wrong/empty file was read — stop and say so.
+                {
+                    var pfx = isPat ? "tblPat" : "tblTmk";
+                    var core = new[] { "CountryLaw", "CountryDue", "DesCaseType", "AreaCountry", "CaseType", "Country" };
+                    int Cnt(Dictionary<string, int> d, string t) => d.TryGetValue(t, out var n) ? n : 0;
+                    var emptyInOld = core.Select(t => pfx + t)
+                        .Where(t => Cnt(diff.CurrentRowCounts, t) > 0 && Cnt(diff.OldRowCounts, t) == 0)
+                        .ToList();
+                    if (emptyInOld.Any())
+                    {
+                        long Size(string p) { try { return new FileInfo(p).Length; } catch { return -1; } }
+                        var counts = string.Join(", ", emptyInOld.Select(t => $"{t}: current {Cnt(diff.CurrentRowCounts, t)} / compare 0"));
+                        return BadRequest(
+                            $"The comparison MDB \"{compareDoc.DocName}\" has no rows in {string.Join(", ", emptyInOld)} " +
+                            $"({counts}). Tables read from it: {diff.OldRowCounts.Count(kv => kv.Value > 0)} with data of {diff.OldRowCounts.Count}; " +
+                            $"file size {Size(compareMdbPath):N0} bytes. Check that the right MDB is attached to that release.");
+                    }
+                }
 
                 // For ActionType / ActionParameter only, replace the current side of
                 // the diff with the live DB tables (the current MDB's copies are
@@ -1771,8 +1793,17 @@ public async Task<IActionResult> GetMdbFiles(int releaseId)
                 {
                     try
                     {
-                        var snap = await ReadTableRows(conn, "hist_" + tbl, new List<string>(), compareYear, compareQuarter);
-                        if (snap.Count > 0) return snap;
+                        // The comparison quarter may never have been locked (no snapshot):
+                        // use the latest snapshot at or before it, never the MDB, which
+                        // doesn't carry action types (everything would show as new).
+                        var period = await ResolveSnapshotPeriod(conn, "hist_" + tbl, compareYear.Value, compareQuarter!);
+                        if (period.HasValue)
+                        {
+                            if (period.Value.Year != compareYear.Value || !string.Equals(period.Value.Quarter, compareQuarter, StringComparison.OrdinalIgnoreCase))
+                                logger.LogInformation("Report DB-diff {Table}: no snapshot for {Y} {Q}; using {SY} {SQ}.", tbl, compareYear, compareQuarter, period.Value.Year, period.Value.Quarter);
+                            var snap = await ReadTableRows(conn, "hist_" + tbl, new List<string>(), period.Value.Year, period.Value.Quarter);
+                            if (snap.Count > 0) return snap;
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -1881,8 +1912,12 @@ public async Task<IActionResult> GetMdbFiles(int releaseId)
                 {
                     try
                     {
-                        var snap = await ReadTableRows(conn, "hist_" + tbl, new List<string>(), compareYear, compareQuarter);
-                        if (snap.Count > 0) older = snap;
+                        var period = await ResolveSnapshotPeriod(conn, "hist_" + tbl, compareYear.Value, compareQuarter!);
+                        if (period.HasValue)
+                        {
+                            var snap = await ReadTableRows(conn, "hist_" + tbl, new List<string>(), period.Value.Year, period.Value.Quarter);
+                            if (snap.Count > 0) older = snap;
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -1914,6 +1949,25 @@ public async Task<IActionResult> GetMdbFiles(int releaseId)
         // supplied they filter SnapshotYear/SnapshotQuarter (hist_* tables); when
         // the table has a Systems column and tags are supplied, rows are scoped to
         // those systems the same way BuildSnapshotQuery does.
+        // Latest (SnapshotYear, SnapshotQuarter) in a hist_ table at or before the given
+        // period. A quarter that was never locked has no snapshot of its own; the most
+        // recent earlier lock is the closest record of what shipped. Quarters are "Q1".."Q4",
+        // so they order correctly as strings.
+        private static async Task<(int Year, string Quarter)?> ResolveSnapshotPeriod(
+            SqlConnection conn, string histTable, int year, string quarter)
+        {
+            using var cmd = new SqlCommand(
+                $@"SELECT TOP 1 SnapshotYear, SnapshotQuarter FROM [{histTable}]
+                   WHERE SnapshotYear < @year OR (SnapshotYear = @year AND SnapshotQuarter <= @quarter)
+                   GROUP BY SnapshotYear, SnapshotQuarter
+                   ORDER BY SnapshotYear DESC, SnapshotQuarter DESC", conn);
+            cmd.Parameters.AddWithValue("@year", year);
+            cmd.Parameters.AddWithValue("@quarter", quarter);
+            using var r = await cmd.ExecuteReaderAsync();
+            if (!await r.ReadAsync()) return null;
+            return (Convert.ToInt32(r[0]), r[1]?.ToString() ?? "");
+        }
+
         private static async Task<List<Dictionary<string, object?>>> ReadTableRows(
             SqlConnection conn, string table, List<string> sysTags, int? year, string? quarter)
         {

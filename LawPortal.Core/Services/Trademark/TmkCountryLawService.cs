@@ -164,12 +164,17 @@ namespace LawPortal.Core.Services
                 {
                     // Detach any tracked entities to avoid concurrency token (tStamp) conflicts
                     _repository.DetachAllEntities();
+                    // The law action entry form doesn't post CPIPermanentID - keep the stored one
+                    countryDue.CPIPermanentID = await _repository.TmkCountryDues.AsNoTracking()
+                        .Where(d => d.CDueId == countryDue.CDueId).Select(d => d.CPIPermanentID).FirstOrDefaultAsync();
                     _repository.TmkCountryDues.Update(countryDue);
                 }
                 else
                 {
                     // Generate CDueId - not an identity column
                     countryDue.CDueId = (await _repository.TmkCountryDues.MaxAsync(d => (int?)d.CDueId) ?? 0) + 1;
+                    // Every new law action gets the next CPI Permanent ID not used yet
+                    countryDue.CPIPermanentID = (await _repository.TmkCountryDues.MaxAsync(d => d.CPIPermanentID) ?? 0) + 1;
                     _repository.TmkCountryDues.Add(countryDue);
                     countryDue.OldFollowupAction = ""; //maybe from copy
                 }

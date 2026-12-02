@@ -18,14 +18,14 @@
                             <div class="col-md-6 px-0">
                                 <div class="form-group float-label">
                                     <label asp-for="Country" class="required"></label>
-                                    <input asp-for="Country" class="form-control form-control-sm" />
+                                    @await Component.InvokeAsync("ComboBox", new { name = "Country", screen = "tmkCountryDueCopy", controller = "Country", area = "Trademark", action = "GetPicklistData", textProperty = "Country", defaultValue = Model.Country })
                                     <span asp-validation-for="Country"></span>
                                 </div>
                             </div>
                             <div class="col-md-6 px-0">
                                 <div class="form-group float-label">
                                     <label asp-for="CaseType" class="required"></label>
-                                    <input asp-for="CaseType" class="form-control form-control-sm" />
+                                    @await Component.InvokeAsync("ComboBox", new { name = "CaseType", screen = "tmkCountryDueCopy", controller = "CaseType", area = "Trademark", action = "GetPicklistData", textProperty = "CaseType", defaultValue = Model.CaseType })
                                     <span asp-validation-for="CaseType"></span>
                                 </div>
                             </div>
@@ -34,14 +34,14 @@
                             <div class="col-md-6 px-0">
                                 <div class="form-group float-label">
                                     <label asp-for="ActionType"></label>
-                                    <input asp-for="ActionType" class="form-control form-control-sm" />
+                                    @await Component.InvokeAsync("ComboBox", new { name = "ActionType", screen = "tmkCountryDueCopy", controller = "ActionType", area = "Trademark", action = "GetPicklistData", textProperty = "ActionType", valuePrimitive = true, filterType = (int)FilterType.Contains, defaultValue = Model.ActionType })
                                     <span asp-validation-for="ActionType"></span>
                                 </div>
                             </div>
                             <div class="col-md-6 px-0">
                                 <div class="form-group float-label">
                                     <label asp-for="ActionDue"></label>
-                                    <input asp-for="ActionDue" class="form-control form-control-sm" />
+                                    @await Component.InvokeAsync("ComboBox", new { name = "ActionDue", screen = "tmkCountryDueCopy", controller = "CountryDue", area = "Trademark", action = "GetPicklistData", textProperty = "ActionDue", valuePrimitive = true, filterType = (int)FilterType.Contains, defaultValue = Model.ActionDue })
                                     <span asp-validation-for="ActionDue"></span>
                                 </div>
                             </div>
@@ -50,14 +50,14 @@
                             <div class="col-md-6 px-0">
                                 <div class="form-group float-label">
                                     <label asp-for="BasedOn"></label>
-                                    <input asp-for="BasedOn" class="form-control form-control-sm" />
+                                    @await Component.InvokeAsync("ComboBox", new { name = "BasedOn", screen = "tmkCountryDueCopy", controller = "CountryDue", area = "Trademark", defaultValue = Model.BasedOn })
                                     <span asp-validation-for="BasedOn"></span>
                                 </div>
                             </div>
                             <div class="col-md-6 px-0">
                                 <div class="form-group float-label">
                                     <label asp-for="Indicator"></label>
-                                    <input asp-for="Indicator" class="form-control form-control-sm" />
+                                    @await Component.InvokeAsync("ComboBox", new { name = "Indicator", screen = "tmkCountryDueCopy", controller = "Indicator", action = "GetPicklistData", textProperty = "Indicator", defaultValue = Model.Indicator })
                                     <span asp-validation-for="Indicator"></span>
                                 </div>
                             </div>
@@ -86,13 +86,21 @@
                             <div class="col-md-4 px-0">
                                 <div class="form-group float-label">
                                     <label asp-for="Recurring"></label>
-                                    <input asp-for="Recurring" type="number" class="form-control form-control-sm" />
+                                    @(Html.Kendo().ComboBox()
+                                        .Name("Recurring")
+                                        .Text(((LawPortal.Core.Entities.Trademark.RecurringOption)Model.Recurring).GetDisplayName())
+                                        .Value(Model.Recurring.ToString())
+                                        .DataTextField("Text")
+                                        .DataValueField("Value")
+                                        .BindTo(Html.GetEnumSelectList<LawPortal.Core.Entities.Trademark.RecurringOption>().OrderBy(o => o.Text))
+                                        .Events(e => e.Change("pageHelper.handleComboBoxInvalidEntry"))
+                                        .HtmlAttributes(new { style = "width: 100%", id = "Recurring_tmkCountryDueCopy" }))
                                 </div>
                             </div>
                             <div class="col-md-4 px-0">
                                 <div class="form-group float-label">
                                     <label asp-for="EffBasedOn"></label>
-                                    <input asp-for="EffBasedOn" class="form-control form-control-sm" />
+                                    @await Component.InvokeAsync("ComboBox", new { name = "EffBasedOn", screen = "tmkCountryDueCopy", controller = "CountryDue", area = "Trademark", defaultValue = Model.EffBasedOn })
                                 </div>
                             </div>
                         </div>

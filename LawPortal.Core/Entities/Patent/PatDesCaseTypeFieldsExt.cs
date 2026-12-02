@@ -29,5 +29,16 @@ namespace LawPortal.Core.Entities.Patent
 
         [NotMapped]
         public string? OriginalSystems { get; set; }
+
+        // Group copy (Copy button): source Des Case Type + Systems, and the JSON array of
+        // { FromField, ToField } rows ticked on the copy screen.
+        [NotMapped]
+        public string? CopyFromDesCaseType { get; set; }
+
+        [NotMapped]
+        public string? CopyFromSystems { get; set; }
+
+        [NotMapped]
+        public string? CopySelectedFields { get; set; }
     }
 }

@@ -1325,4 +1325,17 @@
   <ItemGroup>
     <_ContentIncludedByDefault Remove="Views\iManageWork\_DocumentGrid.cshtml" />
   </ItemGroup>
+  <!--
+    Ship the 32-bit MDB sidecar (LawPortal.Mdb.exe) with every publish, in <publish>\mdbservice\ where
+    MdbGenerationService / MdbComparisonService / DeployController look for it. It is not a project
+    reference (it must stay x86), so without this it only existed where someone had copied it by hand -
+    which is why MDB generation and reports worked in one slot and not the other after a slot swap.
+  -->
+  <!-- Self-contained win-x86: App Service has no 32-bit .NET 8 runtime, so the sidecar must carry its own. -->
+  <Target Name="PublishMdbService" AfterTargets="Publish">
+    <!-- Start clean: a leftover framework-dependent Microsoft.Data.SqlClient.dll (same timestamp) is otherwise not overwritten and throws "not supported on this platform". -->
+    <RemoveDir Directories="$([System.IO.Path]::GetFullPath('$(PublishDir)'))mdbservice\" />
+    <MSBuild Projects="..\LawPortal.Mdb\LawPortal.Mdb.csproj" Targets="Restore" Properties="Configuration=$(Configuration);RuntimeIdentifier=win-x86;SelfContained=true;_MdbServiceRestore=true" />
+    <MSBuild Projects="..\LawPortal.Mdb\LawPortal.Mdb.csproj" Targets="Publish" Properties="Configuration=$(Configuration);RuntimeIdentifier=win-x86;SelfContained=true;PublishDir=$([System.IO.Path]::GetFullPath('$(PublishDir)'))mdbservice\" />
+  </Target>
 </Project>

@@ -32,5 +32,9 @@ namespace LawPortal.Core.Entities.Trademark
 
         [NotMapped]
         public string? CopyFromDesCaseType { get; set; }
+
+        // JSON array of { FromField, ToField } the user ticked on the group-copy screen; null = copy all.
+        [NotMapped]
+        public string? CopySelectedFields { get; set; }
     }
 }

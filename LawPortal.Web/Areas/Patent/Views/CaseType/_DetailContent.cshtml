@@ -36,6 +36,14 @@
                     <span asp-validation-for="Description"></span>
                 </div>
             </div>
+            <div class="col-md-2 d-flex align-items-center">
+                <div class="form-check">
+                    @* bool? - asp-for can't render a checkbox; the hidden false (after it) posts when unticked *@
+                    <input type="checkbox" class="k-checkbox" id="LockPatRecord" name="LockPatRecord" value="true" @(Model.LockPatRecord == true ? "checked" : "") disabled="@(isReadOnly ? "disabled" : null)" />
+                    <label class="k-checkbox-label" for="LockPatRecord">@Localizer["Lock Record?"]</label>
+                    <input type="hidden" name="LockPatRecord" value="false" />
+                </div>
+            </div>
         </div>
         <div class="form-row">
             <div class="col-md-6">

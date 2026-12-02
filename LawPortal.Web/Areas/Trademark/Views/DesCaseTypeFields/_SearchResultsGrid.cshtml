@@ -1,17 +1,17 @@
-@model PageViewModel
+﻿@model PageViewModel
 @inject IStringLocalizer<SharedResource> Localizer
 @inject ISystemSettings<DefaultSetting> Settings
 @using LawPortal.Web.Areas.Shared.ViewModels
 @{
     var settings = await Settings.GetSetting();
-    var baseDetailUrl = Url.Action("Detail", "DesCaseTypeFields", new { desCaseType = "__DCT__", fromSearch = true });
+    var baseDetailUrl = Url.Action("Detail", "DesCaseTypeFields", new { desCaseType = "__DCT__", fromField = "__FF__", toField = "__TF__", systems = "__SY__", fromSearch = true });
     var extDetailUrl = Url.Action("Detail", "DesCaseTypeFieldsExt", new { desCaseType = "__DCT__", fromField = "__FF__", toField = "__TF__", systems = "__SY__", fromSearch = true });
     var detailTemplate = "<a href='#= (IsExt ? \""
         + extDetailUrl
         + "\".replace(\"__DCT__\", encodeURIComponent(DesCaseType||\"\")).replace(\"__FF__\", encodeURIComponent(FromField||\"\")).replace(\"__TF__\", encodeURIComponent(ToField||\"\")).replace(\"__SY__\", encodeURIComponent(Systems||\"\"))"
         + " : \""
         + baseDetailUrl
-        + "\".replace(\"__DCT__\", encodeURIComponent(DesCaseType||\"\"))) #' class='details-link'>#: DesCaseType #</a>";
+        + "\".replace(\"__DCT__\", encodeURIComponent(DesCaseType||\"\")).replace(\"__FF__\", encodeURIComponent(FromField||\"\")).replace(\"__TF__\", encodeURIComponent(ToField||\"\")).replace(\"__SY__\", encodeURIComponent(Systems||\"\"))) #' class='details-link'>#: DesCaseType #</a>";
 }
 
 @(Html.Kendo().Grid<DesCaseTypeFieldsSearchItem>()

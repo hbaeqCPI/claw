@@ -452,14 +452,28 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                 var acSystems = (ac.Systems ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).Select(s => s.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 return parentIndividualSystems.Any(ps => acSystems.Contains(ps));
             }).ToList();
-            var countryNames = await _repository.PatCountries.AsNoTracking()
-                .ToDictionaryAsync(c => c.Country ?? "", c => c.CountryName ?? "");
+            // Country rows are split per Systems, so the same Country code can appear more than once
+            // (e.g. YD). Group instead of ToDictionary and prefer the row whose Systems overlap the area's.
+            var filteredCountries = filtered.Select(ac => ac.Country ?? "").Distinct().ToList();
+            var countryRows = await _repository.PatCountries.AsNoTracking()
+                .Where(c => filteredCountries.Contains(c.Country))
+                .Select(c => new { c.Country, c.CountryName, c.Systems })
+                .ToListAsync();
+            var countryLookup = countryRows.ToLookup(c => c.Country ?? "", StringComparer.OrdinalIgnoreCase);
+            string ResolveCountryName(string country, string acSystems)
+            {
+                var rows = countryLookup[country ?? ""].ToList();
+                if (rows.Count == 0) return "";
+                var acSet = (acSystems ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).Select(s => s.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var match = rows.FirstOrDefault(r => (r.Systems ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).Any(s => acSet.Contains(s.Trim())));
+                return (match ?? rows[0]).CountryName ?? "";
+            }
             var result = filtered.Select(ac => new CountryAreaViewModel
             {
                 Area = ac.Area,
                 Country = ac.Country,
                 Systems = ac.Systems,
-                CountryName = countryNames.GetValueOrDefault(ac.Country ?? "", "")
+                CountryName = ResolveCountryName(ac.Country, ac.Systems)
             }).ToList().ToDataSourceResult(request);
             return Json(result);
         }

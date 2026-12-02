@@ -251,7 +251,8 @@
                                     for (var i = docs.length - 1; i >= 0; i--) {
                                         var d = docs[i];
                                         var selected = i === docs.length - 1 ? ' selected' : '';
-                                        section += '<option value="' + d.DocId + '"' + selected + '>' + d.DocName + '</option>';
+                                        var period = d.Year ? ' (' + d.Year + ' ' + (d.Quarter || '') + ')' : '';
+                                        section += '<option value="' + d.DocId + '"' + selected + '>' + kendo.htmlEncode(d.DocName + period) + '</option>';
                                     }
                                     section += '</select></div>';
                                     section += '<div class="col-md-5"><label class="small text-muted">Compare Against:</label>';
@@ -276,7 +277,7 @@
                                     $.get('@Url.Action("GetCompareMdbFiles")', { releaseId: releaseId, isPat: isPat }, function (mdbFiles) {
                                         sel.empty().append('<option value="">-- Select an MDB --</option>');
                                         $.each(mdbFiles, function (j, f) {
-                                            sel.append('<option value="' + f.DocId + '" data-release-id="' + f.ReleaseId + '">' + f.Text + '</option>');
+                                            sel.append($('<option>').val(f.DocId).attr('data-release-id', f.ReleaseId).text(f.Text));
                                         });
                                     });
                                 });

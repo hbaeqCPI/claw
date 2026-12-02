@@ -3,6 +3,7 @@
 @inject IStringLocalizer<SharedResource> Localizer
 @{
     var addMode = Model.IsNewRecord;
+    var isCopyGroup = addMode && !string.IsNullOrEmpty(Model.CopyFromDesCaseType);
     var detailPagePermission = (DetailPagePermission)ViewData["PagePermission"];
     var fullModify = detailPagePermission.CanEditRecord && (!detailPagePermission.CanEditRemarksOnly);
     bool isReadOnly = !fullModify;
@@ -12,6 +13,11 @@
     @if (addMode)
     {
         <input type="hidden" name="IsNewRecord" value="true" class="boolean" />
+    }
+    @if (isCopyGroup)
+    {
+        <input type="hidden" name="CopyFromDesCaseType" value="@Model.CopyFromDesCaseType" />
+        <input type="hidden" name="CopyFromSystems" value="@(Model.CopyFromSystems ?? "")" />
     }
     <input type="hidden" name="OriginalSystems" value="@(addMode ? "__NEW__" : (string.IsNullOrEmpty(Model.Systems) ? "__EMPTY__" : Model.Systems))" />
     @await Component.InvokeAsync("DetailPageNavLinks", new { pagePermission = detailPagePermission, title = "", addMode = addMode })
@@ -33,6 +39,8 @@
                 </div>
             </div>
         </div>
+        @if (!isCopyGroup)
+        {
         <div class="form-row">
             <div class="col col-sm-8 col-md-7 col-lg-6 col-xl-5">
                 <div class="form-group float-label">
@@ -71,6 +79,28 @@
                 </div>
             </div>
         </div>
+        }
+        else
+        {
+            var copyFields = ViewData["CopyFields"] as IEnumerable<LawPortal.Core.Entities.Trademark.TmkDesCaseTypeFieldsExt> ?? Enumerable.Empty<LawPortal.Core.Entities.Trademark.TmkDesCaseTypeFieldsExt>();
+            <div class="form-row">
+                <div class="col-md-8">
+                    <label class="font-weight-bold">@Localizer["Fields to be copied"] (<span class="dctf-copy-count">@copyFields.Count()</span> / @copyFields.Count())</label>
+                    <input type="hidden" name="CopySelectedFields" value="@(Newtonsoft.Json.JsonConvert.SerializeObject(copyFields.Select(f => new { FromField = f.FromField, ToField = f.ToField })))" />
+                    <div style="max-height: 300px; overflow-y: auto;">
+                        <table class="table table-sm table-bordered mb-3">
+                            <thead><tr><th style="width: 40px;" class="text-center"><input type="checkbox" class="dctf-copy-all" checked title="@Localizer["Select all"]" /></th><th>@Localizer["From Field"]</th><th>@Localizer["To Field"]</th><th class="text-center">@Localizer["In Use?"]</th></tr></thead>
+                            <tbody>
+                                @foreach (var f in copyFields)
+                                {
+                                    <tr><td class="text-center"><input type="checkbox" class="dctf-copy-field" checked data-from="@f.FromField" data-to="@f.ToField" /></td><td>@f.FromField</td><td>@f.ToField</td><td class="text-center">@(f.InUse ? "✓" : "")</td></tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        }
         <div class="form-row">
             <div class="col-md-6">
                 <div class="form-group float-label">
@@ -85,7 +115,19 @@
             </div>
         </div>
     </div>
-
+    @if (!addMode)
+    {
+        <ul class="nav nav-tabs detail cpiDetailInfoNav nav-tabs-horizontal" role="tablist">
+            <li class="nav-item">
+                <a id="tmkDCTFExtFieldsTab" href="#tmkDCTFExtFieldsTabContent" class="nav-link active" data-toggle="tab" role="tab" aria-controls="tmkDCTFExtFieldsTabContent" title="@Localizer["Fields"]">@Localizer["Fields"]</a>
+            </li>
+        </ul>
+        <div class="tab-content detail">
+            <div class="tab-pane active show" id="tmkDCTFExtFieldsTabContent" role="tabpanel" aria-labelledby="tmkDCTFExtFieldsTab">
+                @await Html.PartialAsync("_GridDesCaseTypeFieldsExt", new LawPortal.Web.Areas.Shared.ViewModels.ChildViewModel { Code = Model.DesCaseType, Permission = detailPagePermission }, new ViewDataDictionary(ViewData) { { "Systems", Model.Systems } })
+            </div>
+        </div>
+    }
 </form>
 
 <script>
@@ -94,7 +136,63 @@
             pageHelper.openLink(result.redirectUrl, true);
         }
     };
+    if (@(addMode ? "false" : "true")) {
+    // Fields tab: every _Ext row for this Des Case Type + Systems. Saved as a whole set through FieldsReplaceAll.
+    tmkDesCaseTypeFieldsExtPage.editableGrids = [
+        {
+            name: 'desCaseTypeFieldsExtGrid', isDirty: false,
+            filter: { desCaseType: '@Model.DesCaseType', systems: '@Model.Systems' },
+            beforeSubmit: function() {
+                var defer = $.Deferred();
+                var grid = $("#desCaseTypeFieldsExtGrid").data("kendoGrid");
+                var allData = [];
+                var data = grid.dataSource.data();
+                for (var i = 0; i < data.length; i++) {
+                    var fromVal = $.trim(data[i].FromField || '');
+                    var toVal = $.trim(data[i].ToField || '');
+                    if (!fromVal || !toVal) {
+                        pageHelper.showErrors('From Field and To Field are both required (row ' + (i + 1) + ').');
+                        defer.reject();
+                        return defer.promise();
+                    }
+                    allData.push({ FromField: fromVal, ToField: toVal, InUse: !!data[i].InUse });
+                }
+                $.ajax({
+                    url: '@Url.Action("FieldsReplaceAll", "DesCaseTypeFieldsExt")',
+                    data: JSON.stringify({ desCaseType: '@Model.DesCaseType', systems: '@Model.Systems', allRows: allData }),
+                    contentType: 'application/json',
+                    type: 'POST',
+                    success: function() {
+                        grid.dataSource.read();
+                        defer.resolve();
+                    },
+                    error: function(e) {
+                        pageHelper.showErrors(e);
+                        defer.reject();
+                    }
+                });
+                return defer.promise();
+            }
+        }
+    ];
+    }
     $(document).ready(function() {
+        // Group copy: keep CopySelectedFields in step with the ticked field checkboxes
+        var syncCopyFields = function() {
+            var sel = [];
+            $('.dctf-copy-field:checked').each(function() {
+                sel.push({ FromField: $(this).attr('data-from') || '', ToField: $(this).attr('data-to') || '' });
+            });
+            $('input[name="CopySelectedFields"]').val(JSON.stringify(sel));
+            $('.dctf-copy-count').text(sel.length);
+            var all = $('.dctf-copy-field').length;
+            $('.dctf-copy-all').prop('checked', sel.length === all).prop('indeterminate', sel.length > 0 && sel.length < all);
+        };
+        $('.dctf-copy-field').on('change', syncCopyFields);
+        $('.dctf-copy-all').on('change', function() {
+            $('.dctf-copy-field').prop('checked', $(this).is(':checked'));
+            syncCopyFields();
+        });
         $('.page-nav.add-record').off('click').on('click', function(e) {
             e.preventDefault();
             e.stopPropagation();

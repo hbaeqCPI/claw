@@ -68,7 +68,10 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             }
             entities = entities.BuildCriteria(mainSearchFilters);
             var data = await entities.ToListAsync();
-            return Json(data.ToNavigableDataSourceResult(request, "desCaseType:DesCaseType", "fromField:FromField", "toField:ToField", "systems:Systems"));
+            var navResult = data.ToNavigableDataSourceResult(request, "desCaseType:DesCaseType", "fromField:FromField", "toField:ToField", "systems:Systems");
+            // Must match the Detail RecordKey, which carries isExt so base and _Ext rows with identical values stay distinct
+            navResult.Keys = navResult.Keys?.Select(k => k + "&isExt=True").ToArray();
+            return Json(navResult);
         }
 
         [Authorize(Policy = PatentAuthorizationPolicy.AuxiliaryModify)]
@@ -85,6 +88,18 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                 data.InUse = copyInUse;
             }
 
+            if (!string.IsNullOrEmpty(copyDesCaseType))
+            {
+                // Copy takes the whole Fields tab (every _Ext row of the source Des Case Type + Systems);
+                // the copy screen lists them with checkboxes, all ticked by default.
+                data.CopyFromDesCaseType = copyDesCaseType;
+                data.CopyFromSystems = copySystems ?? "";
+                ViewData["CopyFields"] = await _repository.PatDesCaseTypeFieldsExts.AsNoTracking()
+                    .Where(f => f.DesCaseType == copyDesCaseType && f.Systems == (copySystems ?? ""))
+                    .OrderBy(f => f.FromField)
+                    .ToListAsync();
+            }
+
             var model = new PageViewModel
             {
                 Page = fromSearch ? PageType.Detail : PageType.DetailContent,
@@ -98,8 +113,12 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             return Request.IsAjax() ? PartialView("Index", model) : View("Index", model);
         }
 
-        public async Task<IActionResult> Detail(string desCaseType, string fromField, string toField, string systems = "", bool singleRecord = false, bool fromSearch = false)
+        public async Task<IActionResult> Detail(string desCaseType, string fromField, string toField, string systems = "", bool singleRecord = false, bool fromSearch = false, bool isExt = true)
         {
+            // Record navigator stepped onto a base (non-_Ext) row - hand it to the base screen.
+            if (!isExt)
+                return RedirectToAction("Detail", "DesCaseTypeFields", new { desCaseType, fromField, toField, systems, singleRecord, fromSearch, isExt });
+
             var detail = await _repository.PatDesCaseTypeFieldsExts.AsNoTracking()
                 .FirstOrDefaultAsync(c => c.DesCaseType == desCaseType && c.FromField == fromField && c.ToField == toField && c.Systems == systems);
             if (detail == null)
@@ -118,7 +137,7 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                 PageId = _dataContainer,
                 Title = _localizer["Des Case Type Fields Ext Detail"].ToString(),
                 RecordId = 1,
-                RecordKey = RecordNavigationKey.Build(("desCaseType", desCaseType), ("fromField", fromField), ("toField", toField), ("systems", systems)),
+                RecordKey = RecordNavigationKey.Build(("desCaseType", desCaseType), ("fromField", fromField), ("toField", toField), ("systems", systems), ("isExt", true)),
                 SingleRecord = singleRecord || !Request.IsAjax(),
                 Data = detail,
                 PagePermission = perm
@@ -151,6 +170,48 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             entity.Systems = string.Join(",", newSystems);
 
             var isNewRecord = entity.IsNewRecord || entity.OriginalSystems == "__NEW__" || entity.OriginalSystems == null;
+
+            if (isNewRecord && !string.IsNullOrEmpty(entity.CopyFromDesCaseType))
+            {
+                // Group copy: copy the ticked Fields-tab rows (From, To, In Use) to the new Des Case Type + Systems
+                var sourceRows = await _repository.PatDesCaseTypeFieldsExts.AsNoTracking()
+                    .Where(f => f.DesCaseType == entity.CopyFromDesCaseType && f.Systems == (entity.CopyFromSystems ?? ""))
+                    .ToListAsync();
+                if (entity.CopySelectedFields != null)
+                {
+                    var selected = Newtonsoft.Json.JsonConvert.DeserializeObject<List<ExtFieldsReplaceAllRow>>(entity.CopySelectedFields) ?? new List<ExtFieldsReplaceAllRow>();
+                    var selectedKeys = selected.Select(s => (s.FromField ?? "") + "" + (s.ToField ?? "")).ToHashSet();
+                    sourceRows = sourceRows.Where(f => selectedKeys.Contains((f.FromField ?? "") + "" + (f.ToField ?? ""))).ToList();
+                }
+                if (!sourceRows.Any())
+                    return new JsonBadRequest("Select at least one field to copy.");
+
+                // Same rule as a single save: a (DesCaseType, From, To) may not repeat a system
+                var targetRows = await _repository.PatDesCaseTypeFieldsExts.AsNoTracking()
+                    .Where(f => f.DesCaseType == entity.DesCaseType && f.Systems != null && f.Systems != "")
+                    .Select(f => new { f.FromField, f.ToField, f.Systems })
+                    .ToListAsync();
+                var conflicts = sourceRows
+                    .Where(src => targetRows.Any(t => t.FromField == src.FromField && t.ToField == src.ToField
+                        && t.Systems.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(s => s.Trim())
+                            .Any(s => newSystems.Contains(s, StringComparer.OrdinalIgnoreCase))))
+                    .Select(src => $"{src.FromField} / {src.ToField}")
+                    .ToList();
+                if (conflicts.Any())
+                    return new JsonBadRequest($"These fields already exist for Des Case Type '{entity.DesCaseType}' with one of the selected systems: {string.Join(", ", conflicts)}");
+
+                foreach (var src in sourceRows)
+                {
+                    await _repository.Database.ExecuteSqlRawAsync(
+                        @"INSERT INTO tblPatDesCaseTypeFields_Ext (DesCaseType, FromField, ToField, InUse, Systems, CreatedBy, UpdatedBy, DateCreated, LastUpdate)
+                          VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8)",
+                        entity.DesCaseType ?? "", src.FromField ?? "", src.ToField ?? "", src.InUse, entity.Systems,
+                        userName ?? "", userName ?? "", now, now);
+                }
+
+                var first = sourceRows.OrderBy(f => f.FromField).First();
+                return Json(new { redirectUrl = Url.Action("Detail", new { desCaseType = entity.DesCaseType, fromField = first.FromField, toField = first.ToField, systems = entity.Systems, singleRecord = true }) });
+            }
 
             if (!isNewRecord)
             {
@@ -264,6 +325,81 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             return ViewComponent("RecordStamps", new { createdBy = "", dateCreated = (DateTime?)null, updatedBy = "", lastUpdate = (DateTime?)null });
         }
 
+        // ---- Fields tab: every _Ext row sharing this record's DesCaseType + Systems ----
+
+        public async Task<IActionResult> FieldsRead([DataSourceRequest] DataSourceRequest request, string desCaseType, string systems = "")
+        {
+            var data = await _repository.PatDesCaseTypeFieldsExts.AsNoTracking()
+                .Where(f => f.DesCaseType == desCaseType && f.Systems == (systems ?? ""))
+                .OrderBy(f => f.FromField)
+                .ToListAsync();
+            return Json(data.ToDataSourceResult(request));
+        }
+
+        // The grid's beforeSubmit already wrote every row through FieldsReplaceAll; this only acknowledges the batch.
+        [HttpPost, Authorize(Policy = PatentAuthorizationPolicy.AuxiliaryModify)]
+        public IActionResult FieldsUpdate([DataSourceRequest] DataSourceRequest request) =>
+            Ok(new { success = "Record has been saved successfully." });
+
+        [HttpPost, Authorize(Policy = PatentAuthorizationPolicy.AuxiliaryCanDelete)]
+        public async Task<IActionResult> FieldsDestroy([DataSourceRequest] DataSourceRequest request, [Bind(Prefix = "deleted")] PatDesCaseTypeFieldsExt deleted)
+        {
+            if (deleted != null && !string.IsNullOrEmpty(deleted.FromField))
+            {
+                await _repository.Database.ExecuteSqlRawAsync(
+                    "DELETE FROM tblPatDesCaseTypeFields_Ext WHERE DesCaseType=@p0 AND FromField=@p1 AND ToField=@p2 AND Systems=@p3",
+                    deleted.DesCaseType ?? "", deleted.FromField ?? "", deleted.ToField ?? "", deleted.Systems ?? "");
+            }
+            return Ok(new { success = "Record deleted successfully." });
+        }
+
+        [HttpPost, Authorize(Policy = PatentAuthorizationPolicy.AuxiliaryModify)]
+        public async Task<IActionResult> FieldsReplaceAll([FromBody] ExtFieldsReplaceAllRequest model)
+        {
+            if (model == null || string.IsNullOrEmpty(model.DesCaseType))
+                return BadRequest("Invalid request.");
+            var rows = model.AllRows ?? new List<ExtFieldsReplaceAllRow>();
+            if (rows.Any(r => string.IsNullOrWhiteSpace(r.FromField) || string.IsNullOrWhiteSpace(r.ToField)))
+                return BadRequest("From Field and To Field are both required.");
+            var dupe = rows.GroupBy(r => (r.FromField.Trim().ToUpper(), r.ToField.Trim().ToUpper())).FirstOrDefault(g => g.Count() > 1);
+            if (dupe != null)
+                return BadRequest($"From Field '{dupe.First().FromField}' / To Field '{dupe.First().ToField}' is listed more than once.");
+
+            var systems = model.Systems ?? "";
+            // Keep the audit stamps of rows that survive the replace; only new or changed rows get a fresh update stamp.
+            var existing = await _repository.PatDesCaseTypeFieldsExts.AsNoTracking()
+                .Where(f => f.DesCaseType == model.DesCaseType && f.Systems == systems)
+                .ToListAsync();
+            var byKey = existing
+                .GroupBy(f => ((f.FromField ?? "").ToUpper(), (f.ToField ?? "").ToUpper()))
+                .ToDictionary(g => g.Key, g => g.First());
+
+            var userName = User.GetUserName();
+            var now = DateTime.Now;
+
+            await _repository.Database.ExecuteSqlRawAsync(
+                "DELETE FROM tblPatDesCaseTypeFields_Ext WHERE DesCaseType=@p0 AND Systems=@p1",
+                model.DesCaseType, systems);
+
+            foreach (var row in rows)
+            {
+                var from = row.FromField.Trim();
+                var to = row.ToField.Trim();
+                byKey.TryGetValue((from.ToUpper(), to.ToUpper()), out var old);
+                var changed = old == null || old.InUse != row.InUse;
+                await _repository.Database.ExecuteSqlRawAsync(
+                    @"INSERT INTO tblPatDesCaseTypeFields_Ext (DesCaseType, FromField, ToField, InUse, Systems, CreatedBy, UpdatedBy, DateCreated, LastUpdate)
+                      VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8)",
+                    model.DesCaseType, from, to, row.InUse, systems,
+                    old?.CreatedBy ?? userName ?? "",
+                    changed ? (userName ?? "") : (old.UpdatedBy ?? ""),
+                    old?.DateCreated ?? now,
+                    changed ? now : (old.LastUpdate ?? now));
+            }
+
+            return Ok();
+        }
+
         public IActionResult GetSystemList()
         {
             return Json(Helpers.SystemsHelper.ForPatent);
@@ -287,5 +423,19 @@ namespace LawPortal.Web.Areas.Patent.Controllers
         {
             return await GetPicklistData(_repository.PatDesCaseTypeFieldsExts.AsQueryable(), request, property, text, filterType, requiredRelation);
         }
+    }
+
+    public class ExtFieldsReplaceAllRequest
+    {
+        public string DesCaseType { get; set; }
+        public string Systems { get; set; }
+        public List<ExtFieldsReplaceAllRow> AllRows { get; set; }
+    }
+
+    public class ExtFieldsReplaceAllRow
+    {
+        public string FromField { get; set; }
+        public string ToField { get; set; }
+        public bool InUse { get; set; }
     }
 }

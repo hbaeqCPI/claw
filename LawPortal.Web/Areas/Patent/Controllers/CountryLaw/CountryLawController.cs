@@ -473,14 +473,15 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             {
                 var sourceDues = await _countryLawService.GetCountryDues(srcCountry, srcCaseType);
                 var maxDueId = await _countryLawService.PatCountryDues.MaxAsync(d => (int?)d.CDueId) ?? 0;
+                var maxPermId = await _countryLawService.PatCountryDues.MaxAsync(d => d.CPIPermanentID) ?? 0;
                 foreach (var due in sourceDues)
                 {
                     due.CDueId = ++maxDueId;
                     due.Country = newCountryLaw.Country;
                     due.CaseType = newCountryLaw.CaseType;
                     due.Systems = newCountryLaw.Systems;
-                    due.CPIAction = false;
-                    due.CPIPermanentID = 0;
+                    due.CPIAction = true;
+                    due.CPIPermanentID = ++maxPermId;
                     due.UserID = userName;
                     due.DateCreated = now;
                     due.LastUpdate = now;
@@ -552,6 +553,20 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             return await GetPicklistData(_countryLawService.PatCountryLaws, request, property, text, filterType, requiredRelation);
         }
 
+        // Label Tax Sched values from both the main table (edited here) and
+        // tblPatCountryLaw_Ext (the existing values), so the picklist is not limited
+        // to the handful of records already saved from this screen.
+        public async Task<IActionResult> GetLabelTaxSchedList(string property = "LabelTaxSched", string text = "", FilterType filterType = FilterType.Contains)
+        {
+            var main = _countryLawService.PatCountryLaws.Where(c => c.LabelTaxSched != null && c.LabelTaxSched != "").Select(c => c.LabelTaxSched);
+            var ext = _repository.PatCountryLawExts.Where(e => e.LabelTaxSched != null && e.LabelTaxSched != "").Select(e => e.LabelTaxSched);
+            var query = main.Union(ext);
+            if (!string.IsNullOrEmpty(text))
+                query = query.Where(v => EF.Functions.Like(v, $"%{text}%"));
+            var list = await query.OrderBy(v => v).ToListAsync();
+            return Json(list.Select(v => new { LabelTaxSched = v }));
+        }
+
         public async Task<IActionResult> GetCountryList(string property, string text, FilterType filterType)
         {
             var countryLawCountries = _countryLawService.PatCountryLaws.Select(cl => cl.Country).Distinct();
@@ -619,8 +634,8 @@ namespace LawPortal.Web.Areas.Patent.Controllers
         {
             var countryDue = await _countryLawService.GetCountryDue(cDueId);
             countryDue.CDueId = 0;
-            countryDue.CPIAction = false;
-            countryDue.CPIPermanentID = 0;
+            countryDue.CPIAction = true;
+            countryDue.CPIPermanentID = null; // a fresh one is assigned when the copy is saved
 
             ViewBag.CopyLawAction = true;
             return PartialView("_CountryDueEntry", countryDue);
@@ -988,6 +1003,16 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             {
                 detail.HasDesignatedCountries = await _countryLawService.HasDesignatedCountries(detail.Country, detail.CaseType);
 
+                // The main row's LabelTaxSched is only filled once the record has been saved
+                // from this screen; until then the existing value lives on tblPatCountryLaw_Ext
+                // (keyed on Country + CaseType, see AddRelatedDataCriteria). Show that instead
+                // of a blank so a save carries it over rather than wiping it.
+                if (string.IsNullOrEmpty(detail.LabelTaxSched))
+                    detail.LabelTaxSched = await _repository.PatCountryLawExts.AsNoTracking()
+                        .Where(e => e.Country == detail.Country && e.CaseType == detail.CaseType && e.LabelTaxSched != null && e.LabelTaxSched != "")
+                        .Select(e => e.LabelTaxSched)
+                        .FirstOrDefaultAsync();
+
                 // Populate CountryName and CaseTypeDescription
                 var countryEntity = await _patCountryService.QueryableList.AsNoTracking()
                     .FirstOrDefaultAsync(c => c.Country == country);
@@ -1134,6 +1159,13 @@ namespace LawPortal.Web.Areas.Patent.Controllers
 
             countryLaws = Helpers.QueryHelper.ApplySystemsFilter(countryLaws, mainSearchFilters, a => a.Systems);
 
+            // ----- Created / Last Updated date ranges on the country law row itself -----
+            var stampFilters = mainSearchFilters.Where(f => f.Property == "DateCreatedFrom" || f.Property == "DateCreatedTo" ||
+                                                            f.Property == "LastUpdateFrom" || f.Property == "LastUpdateTo").ToList();
+            foreach (var f in stampFilters.Where(f => !string.IsNullOrEmpty(f.Value)))
+                countryLaws = ApplyRelatedFilter(countryLaws, f.Property, f.Value);
+            foreach (var f in stampFilters) mainSearchFilters.Remove(f);
+
             // ----- Law Actions tab filters (prefix "LawAction.") -----
             var lawActionFilters = mainSearchFilters.Where(f => f.Property != null && f.Property.StartsWith("LawAction.") && !string.IsNullOrEmpty(f.Value)).ToList();
             if (lawActionFilters.Any())
@@ -1198,14 +1230,15 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                     var baseName = isFrom ? propertyName.Substring(0, propertyName.Length - 4) : propertyName.Substring(0, propertyName.Length - 2);
                     var param = System.Linq.Expressions.Expression.Parameter(typeof(T));
                     var prop = System.Linq.Expressions.Expression.Property(param, baseName);
-                    var hasValue = System.Linq.Expressions.Expression.Property(prop, "HasValue");
-                    var propValue = System.Linq.Expressions.Expression.Property(prop, "Value");
-                    System.Linq.Expressions.Expression comparison;
-                    if (isFrom)
-                        comparison = System.Linq.Expressions.Expression.GreaterThanOrEqual(propValue, System.Linq.Expressions.Expression.Constant(dt));
-                    else
-                        comparison = System.Linq.Expressions.Expression.LessThanOrEqual(propValue, System.Linq.Expressions.Expression.Constant(dt.AddDays(1).AddSeconds(-1)));
-                    var body = System.Linq.Expressions.Expression.AndAlso(hasValue, comparison);
+                    // Bind the date through a closure so EF sends it as a typed parameter. An
+                    // Expression.Constant is inlined as a datetime2 literal ('...00.0000000'),
+                    // which SQL Server cannot convert when comparing to a datetime column.
+                    DateTime? bound = isFrom ? dt : dt.AddDays(1).AddSeconds(-1);
+                    System.Linq.Expressions.Expression<Func<DateTime?>> boundExpr = () => bound;
+                    var dateValue = System.Linq.Expressions.Expression.Convert(boundExpr.Body, prop.Type);
+                    var body = isFrom
+                        ? System.Linq.Expressions.Expression.GreaterThanOrEqual(prop, dateValue)
+                        : System.Linq.Expressions.Expression.LessThanOrEqual(prop, dateValue);
                     var lambda = System.Linq.Expressions.Expression.Lambda<Func<T, bool>>(body, param);
                     return query.Where(lambda);
                 }
@@ -1295,7 +1328,7 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             if (request.Sorts != null && request.Sorts.Any())
                 model = model.ApplySorting(request.Sorts);
             else
-                model = model.OrderBy(c => c.Country).ThenBy(c => c.CaseType);
+                model = model.OrderBy(c => c.CountryName).ThenBy(c => c.CaseType);
 
             // Keys for the detail-page record navigator. A country law record is keyed
             // on (Country, CaseType, Systems) — the same three values the search

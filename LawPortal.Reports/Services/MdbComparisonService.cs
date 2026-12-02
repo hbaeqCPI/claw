@@ -285,46 +285,86 @@ namespace LawPortal.Reports.Services
             string GetKey(Dictionary<string, object?> row) =>
                 string.Join("|", keyColumns.Select(k => Norm(row, k)));
 
-            var currentByKey = new Dictionary<string, Dictionary<string, object?>>();
-            foreach (var row in currentRows) currentByKey[GetKey(row)] = row;
+            // Several rows can share one key (e.g. CountryExp has both a 25-0-0 and a
+            // 25-6-0 "Expiration / Parent/PCT" row for SPC/SEP). A last-row-wins
+            // dictionary paired those arbitrarily, so a different row order in the
+            // two files showed unchanged terms as "modified". Match per key as a
+            // multiset instead: identical rows pair off first, the remainder pair up
+            // by fewest differing columns, and any surplus is a real add/delete.
+            var currentByKey = currentRows.GroupBy(GetKey).ToDictionary(g => g.Key, g => g.ToList());
+            var oldByKey = oldRows.GroupBy(GetKey).ToDictionary(g => g.Key, g => g.ToList());
 
-            var oldByKey = new Dictionary<string, Dictionary<string, object?>>();
-            foreach (var row in oldRows) oldByKey[GetKey(row)] = row;
-
-            // Added rows (in current but not in old)
-            foreach (var kvp in currentByKey)
-                if (!oldByKey.ContainsKey(kvp.Key))
-                    diff.AddedRows.Add(new RowDiff
-                    {
-                        Values = kvp.Value,
-                        ChangedColumns = new HashSet<string>(kvp.Value.Keys.Where(c => !IgnoreColumns.Contains(c)))
-                    });
-
-            // Deleted rows (in old but not in current)
-            foreach (var kvp in oldByKey)
-                if (!currentByKey.ContainsKey(kvp.Key))
-                    diff.DeletedRows.Add(new RowDiff { Values = kvp.Value });
-
-            // Modified rows (in both but with different values)
-            foreach (var kvp in currentByKey)
+            HashSet<string> ChangedCols(Dictionary<string, object?> newRow, Dictionary<string, object?> oldRow)
             {
-                if (!oldByKey.TryGetValue(kvp.Key, out var oldRow)) continue;
-                var newRow = kvp.Value;
                 var changedCols = new HashSet<string>();
                 foreach (var col in newRow.Keys)
                 {
                     if (IgnoreColumns.Contains(col)) continue;
+                    // A column the old MDB's table doesn't have at all (e.g. Dy added to
+                    // CountryExp) is a schema difference, not a data change — the reader
+                    // emits every column (nulls included), so a missing key means missing column.
+                    if (!oldRow.ContainsKey(col)) continue;
                     if (Norm(newRow, col) != Norm(oldRow, col))
                         changedCols.Add(col);
                 }
-                if (changedCols.Any())
+                return changedCols;
+            }
+
+            RowDiff Added(Dictionary<string, object?> row) => new RowDiff
+            {
+                Values = row,
+                ChangedColumns = new HashSet<string>(row.Keys.Where(c => !IgnoreColumns.Contains(c)))
+            };
+
+            foreach (var (key, curList) in currentByKey)
+            {
+                if (!oldByKey.TryGetValue(key, out var oldListSrc))
+                {
+                    foreach (var row in curList) diff.AddedRows.Add(Added(row));
+                    continue;
+                }
+
+                var cur = curList.ToList();
+                var old = oldListSrc.ToList();
+
+                // 1) identical rows cancel out
+                for (int i = cur.Count - 1; i >= 0; i--)
+                {
+                    var j = old.FindIndex(o => ChangedCols(cur[i], o).Count == 0);
+                    if (j < 0) continue;
+                    cur.RemoveAt(i);
+                    old.RemoveAt(j);
+                }
+
+                // 2) pair what's left as modifications, closest match first
+                while (cur.Count > 0 && old.Count > 0)
+                {
+                    var best = (ci: 0, oi: 0, cols: ChangedCols(cur[0], old[0]));
+                    for (int ci = 0; ci < cur.Count; ci++)
+                        for (int oi = 0; oi < old.Count; oi++)
+                        {
+                            var cols = ChangedCols(cur[ci], old[oi]);
+                            if (cols.Count < best.cols.Count) best = (ci, oi, cols);
+                        }
                     diff.ModifiedRows.Add(new RowDiff
                     {
-                        Values = newRow,
-                        OldValues = oldRow,
-                        ChangedColumns = changedCols
+                        Values = cur[best.ci],
+                        OldValues = old[best.oi],
+                        ChangedColumns = best.cols
                     });
+                    cur.RemoveAt(best.ci);
+                    old.RemoveAt(best.oi);
+                }
+
+                // 3) surplus on either side
+                foreach (var row in cur) diff.AddedRows.Add(Added(row));
+                foreach (var row in old) diff.DeletedRows.Add(new RowDiff { Values = row });
             }
+
+            // Deleted rows (key in old but not in current)
+            foreach (var (key, oldList) in oldByKey)
+                if (!currentByKey.ContainsKey(key))
+                    foreach (var row in oldList) diff.DeletedRows.Add(new RowDiff { Values = row });
 
             return diff;
         }
@@ -384,7 +424,8 @@ namespace LawPortal.Reports.Services
                         StringComparer.OrdinalIgnoreCase);
                     sameEntity = (a, b) =>
                     {
-                        var cols = a.Values.Keys.Union(b.Values.Keys)
+                        // Columns both sides have — one only in the newer MDB is schema, not data
+                        var cols = a.Values.Keys.Intersect(b.Values.Keys, StringComparer.OrdinalIgnoreCase)
                             .Where(c => !keySet.Contains(c) && !IgnoreColumns.Contains(c))
                             .ToList();
                         if (cols.Count == 0) return false; // key-only table: can't prove sameness
@@ -468,7 +509,9 @@ namespace LawPortal.Reports.Services
                             : pdt.ToString("yyyy-MM-dd HH:mm:ss");
                     // Whitespace: trim, collapse runs, normalize line endings.
                     s = s.Trim().Replace("\r\n", "\n").Replace("\r", "\n");
-                    while (s.Contains("  ")) s = s.Replace("  ", " ");
+                    // Spaces/tabs at a line edge are invisible in the report ("2020) \n" vs "2020)\n").
+                    s = System.Text.RegularExpressions.Regex.Replace(s, @"[ \t]+(?=\n)|(?<=\n)[ \t]+", "");
+                    s = System.Text.RegularExpressions.Regex.Replace(s, @"[ \t]{2,}", " ");
                     return s;
                 default:
                     return v.ToString()?.Trim() ?? "";

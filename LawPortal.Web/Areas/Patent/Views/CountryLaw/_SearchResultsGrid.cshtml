@@ -18,8 +18,8 @@
                                             columns.Bound(c => c.Systems);
                                             columns.Bound(c => c.LabelTaxSched);
                                             columns.Bound(c => c.UserID).Hidden();
-                                            columns.Bound(c => c.DateCreated).Format("{0:dd-MMM-yyyy}").Hidden();
-                                            columns.Bound(c => c.LastUpdate).Format("{0:dd-MMM-yyyy}").Hidden();
+                                            columns.Bound(c => c.DateCreated).Title("Created Date").Format("{0:dd-MMM-yyyy}").Width(130);
+                                            columns.Bound(c => c.LastUpdate).Title("Last Updated Date").Format("{0:dd-MMM-yyyy}").Width(150);
                                         })
                                         .ToolBar(tools => tools.ClientTemplate(Model.ToolbarTemplate(Url.Action("Add", new { fromSearch = true }), Localizer["Add"], Localizer["Export to Excel"])))
                                         .AutoBind(false)
@@ -34,7 +34,7 @@
                                             .Read(read => read.Action("PageRead", "CountryLaw")
                                             .Data("patCountryLawPage.gridMainSearchFilters")
                                             )
-                                        .Sort(sort => sort.Add(c => c.CountryName))
+                                        .Sort(sort => { sort.Add(c => c.CountryName); sort.Add(c => c.CaseType); })
                                     )
                                     .HtmlAttributes(new { @class = "kendo-Grid" })
 )

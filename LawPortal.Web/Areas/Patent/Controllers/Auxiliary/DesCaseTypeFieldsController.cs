@@ -7,6 +7,7 @@ using Kendo.Mvc.UI;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Newtonsoft.Json;
 using Microsoft.Extensions.Localization;
 using LawPortal.Core.Entities.Patent;
 using LawPortal.Core.Interfaces;
@@ -71,24 +72,35 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                 !string.Equals(f.Property, "IsExt", StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(f.Property, "InUse", StringComparison.OrdinalIgnoreCase)).ToList();
 
+            // Each side gets its own copy: ApplySystemsFilter removes SystemName from the list it is given.
+            List<QueryFilterViewModel> CloneFilters() =>
+                otherFilters?.Select(f => new QueryFilterViewModel { Property = f.Property, Operator = f.Operator, Value = f.Value }).ToList()
+                ?? new List<QueryFilterViewModel>();
+
             var baseItems = new List<DesCaseTypeFieldsSearchItem>();
             // Base has no InUse column — if the user narrowed on InUse we skip base.
             if (extFilter != "true" && string.IsNullOrEmpty(inUseFilter))
             {
                 var baseEntities = _repository.PatDesCaseTypeFields.AsNoTracking().AsQueryable();
                 if (otherFilters != null && otherFilters.Count > 0)
-                    baseEntities = baseEntities.BuildCriteria(otherFilters);
-                var baseRows = await baseEntities
-                    .Select(e => new { e.DesCaseType, e.Systems })
-                    .Distinct()
-                    .ToListAsync();
-                baseItems = baseRows.Select(b => new DesCaseTypeFieldsSearchItem
                 {
-                    DesCaseType = b.DesCaseType,
-                    InUse = null,
-                    Systems = b.Systems,
-                    IsExt = false
-                }).ToList();
+                    // SystemName isn't an entity property - turn it into a Systems LIKE filter first.
+                    var baseFilters = CloneFilters();
+                    baseEntities = Helpers.QueryHelper.ApplySystemsFilter(baseEntities, baseFilters, a => a.Systems);
+                    baseEntities = baseEntities.BuildCriteria(baseFilters);
+                }
+                // One row per From/To record (previously one row per DesCaseType + Systems group,
+                // which left From / To blank on the search results).
+                baseItems = await baseEntities
+                    .Select(e => new DesCaseTypeFieldsSearchItem
+                    {
+                        DesCaseType = e.DesCaseType,
+                        FromField = e.FromField,
+                        ToField = e.ToField,
+                        InUse = null,
+                        Systems = e.Systems,
+                        IsExt = false
+                    }).ToListAsync();
             }
 
             var extItems = new List<DesCaseTypeFieldsSearchItem>();
@@ -96,7 +108,11 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             {
                 var extEntities = _repository.PatDesCaseTypeFieldsExts.AsNoTracking().AsQueryable();
                 if (otherFilters != null && otherFilters.Count > 0)
-                    extEntities = extEntities.BuildCriteria(otherFilters);
+                {
+                    var extFilters = CloneFilters();
+                    extEntities = Helpers.QueryHelper.ApplySystemsFilter(extEntities, extFilters, a => a.Systems);
+                    extEntities = extEntities.BuildCriteria(extFilters);
+                }
                 extItems = await extEntities
                     .Select(e => new DesCaseTypeFieldsSearchItem
                     {
@@ -113,7 +129,7 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             if (inUseFilter == "true") combined = combined.Where(x => x.InUse == true);
             else if (inUseFilter == "false") combined = combined.Where(x => x.InUse == false);
 
-            return Json(combined.OrderBy(x => x.DesCaseType).ToList().ToNavigableDataSourceResult(request, "desCaseType:DesCaseType"));
+            return Json(combined.OrderBy(x => x.DesCaseType).ThenBy(x => x.Systems).ThenBy(x => x.FromField).ToList().ToNavigableDataSourceResult(request, "desCaseType:DesCaseType", "fromField:FromField", "toField:ToField", "systems:Systems", "isExt:IsExt"));
         }
 
         public async Task<IActionResult> FieldsRead([DataSourceRequest] DataSourceRequest request, string desCaseType, string systems = "")
@@ -128,11 +144,16 @@ namespace LawPortal.Web.Areas.Patent.Controllers
 
         [HttpPost, Authorize(Policy = PatentAuthorizationPolicy.AuxiliaryModify)]
         public async Task<IActionResult> FieldsUpdate([DataSourceRequest] DataSourceRequest request,
-            string desCaseType = "", string systems = "",
+            string desCaseType = "", string systems = "", bool replacedAll = false,
             [Bind(Prefix = "updated")] IList<PatDesCaseTypeFields> updated = null,
             [Bind(Prefix = "new")] IList<PatDesCaseTypeFields> added = null,
             [Bind(Prefix = "deleted")] IList<PatDesCaseTypeFields> deleted = null)
         {
+            // The detail grid's beforeSubmit already called FieldsReplaceAll (delete + re-insert every row).
+            // Re-applying the same new rows here is what produced duplicate entries on save.
+            if (replacedAll)
+                return Ok(new { success = "Record has been saved successfully." });
+
             // kendoGridSave parameterMap converts keys to "models" prefix
             // Fall back: if all are empty, try "models" prefix via Request.Form
             if ((updated == null || !updated.Any()) && (added == null || !added.Any()) && (deleted == null || !deleted.Any()))
@@ -201,6 +222,9 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             if (model == null || string.IsNullOrEmpty(model.DesCaseType))
                 return BadRequest("Invalid request.");
 
+            if (model.AllRows != null && model.AllRows.Any(r => string.IsNullOrWhiteSpace(r.FromField) || string.IsNullOrWhiteSpace(r.ToField)))
+                return BadRequest("From Field and To Field are both required.");
+
             // Delete all existing records for this group
             await _repository.Database.ExecuteSqlRawAsync(
                 "DELETE FROM tblPatDesCaseTypeFields WHERE DesCaseType=@p0 AND Systems=@p1",
@@ -211,11 +235,11 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             {
                 foreach (var row in model.AllRows)
                 {
-                    if (!string.IsNullOrEmpty(row.FromField))
+                    if (!string.IsNullOrWhiteSpace(row.FromField) && !string.IsNullOrWhiteSpace(row.ToField))
                     {
                         await _repository.Database.ExecuteSqlRawAsync(
                             "INSERT INTO tblPatDesCaseTypeFields (DesCaseType, FromField, ToField, Systems) VALUES (@p0, @p1, @p2, @p3)",
-                            model.DesCaseType, row.FromField ?? "", row.ToField ?? "", model.Systems ?? "");
+                            model.DesCaseType, row.FromField.Trim(), row.ToField.Trim(), model.Systems ?? "");
                     }
                 }
             }
@@ -238,6 +262,10 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                 {
                     data.CopyFromSystems = copySystems ?? "";
                     data.CopyFromDesCaseType = copyDesCaseType ?? "";
+                    ViewData["CopyFields"] = await _repository.PatDesCaseTypeFields.AsNoTracking()
+                        .Where(f => f.DesCaseType == copyDesCaseType && f.Systems == (copySystems ?? ""))
+                        .OrderBy(f => f.FromField)
+                        .ToListAsync();
                 }
             }
 
@@ -254,8 +282,13 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             return Request.IsAjax() ? PartialView("Index", model) : View("Index", model);
         }
 
-        public async Task<IActionResult> Detail(string desCaseType, string fromField = "", string toField = "", string systems = "", bool singleRecord = false, bool fromSearch = false)
+        public async Task<IActionResult> Detail(string desCaseType, string fromField = "", string toField = "", string systems = "", bool singleRecord = false, bool fromSearch = false, bool isExt = false)
         {
+            // The search mixes base and _Ext rows; the record navigator steps through both using this
+            // screen's Detail url, so hand an _Ext key over to the _Ext screen.
+            if (isExt)
+                return RedirectToAction("Detail", "DesCaseTypeFieldsExt", new { desCaseType, fromField, toField, systems, singleRecord, fromSearch, isExt });
+
             // Check that at least one record exists for this DesCaseType
             var exists = await _repository.PatDesCaseTypeFields.AsNoTracking()
                 .AnyAsync(c => c.DesCaseType == desCaseType);
@@ -279,14 +312,14 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             var perm = await GetPermission();
             perm.AddScreenUrl = perm.CanAddRecord ? Url.Action("Add", new { fromSearch = true }) : "";
             perm.DeleteScreenUrl = perm.CanDeleteRecord ? Url.Action("Delete", new { desCaseType = desCaseType }) : "";
-            perm.CopyScreenUrl = perm.CanCopyRecord ? Url.Action("Add", new { fromSearch = true, copyDesCaseType = desCaseType, copyGroup = true }) : "";
+            perm.CopyScreenUrl = perm.CanCopyRecord ? Url.Action("Add", new { fromSearch = true, copyDesCaseType = desCaseType, copySystems = systems, copyGroup = true }) : "";
             perm.IsCopyScreenPopup = false;
             var model = new PageViewModel
             {
                 Page = PageType.Detail,
                 PageId = _dataContainer,
                 Title = _localizer["Des Case Type Fields Detail"].ToString(),
-                RecordKey = RecordNavigationKey.Build(("desCaseType", desCaseType)),
+                RecordKey = RecordNavigationKey.Build(("desCaseType", desCaseType), ("fromField", fromField), ("toField", toField), ("systems", systems), ("isExt", false)),
                 RecordId = 1,
                 SingleRecord = singleRecord || !Request.IsAjax(),
                 Data = detail,
@@ -300,10 +333,16 @@ namespace LawPortal.Web.Areas.Patent.Controllers
         public async Task<IActionResult> Save([FromBody] PatDesCaseTypeFields entity)
         {
             // Group copy or detail page system update doesn't submit FromField/ToField
-            if (!string.IsNullOrEmpty(entity.CopyFromSystems) || string.IsNullOrEmpty(entity.FromField))
+            var isNewEntry = entity.IsNewRecord || entity.OriginalSystems == "__NEW__" || entity.OriginalSystems == null;
+            var isGroupCopy = isNewEntry && !string.IsNullOrEmpty(entity.CopyFromSystems);
+            if (isGroupCopy || (!isNewEntry && string.IsNullOrEmpty(entity.FromField)))
             {
                 ModelState.Remove("FromField");
                 ModelState.Remove("ToField");
+            }
+            else if (string.IsNullOrWhiteSpace(entity.FromField) || string.IsNullOrWhiteSpace(entity.ToField))
+            {
+                return new JsonBadRequest("From Field and To Field are both required.");
             }
             if (!ModelState.IsValid) return new JsonBadRequest(new { errors = ModelState.Errors() });
 
@@ -332,14 +371,25 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                 if (overlap.Any())
                     return new JsonBadRequest($"The following systems already exist for Des Case Type '{entity.DesCaseType}': {string.Join(", ", overlap)}");
 
-                // Bulk-copy all From/To records from source with the combined Systems string
+                // Copy the From/To records the user ticked (all of them when no selection was posted)
                 var newSystems = string.Join(",", individualSystems);
-                await _repository.Database.ExecuteSqlRawAsync(
-                    @"INSERT INTO tblPatDesCaseTypeFields (DesCaseType, FromField, ToField, Systems)
-                      SELECT @p0, FromField, ToField, @p1
-                      FROM tblPatDesCaseTypeFields
-                      WHERE DesCaseType=@p2 AND Systems=@p3",
-                    entity.DesCaseType ?? "", newSystems, entity.CopyFromDesCaseType ?? entity.DesCaseType ?? "", entity.CopyFromSystems);
+                var sourceFields = await _repository.PatDesCaseTypeFields.AsNoTracking()
+                    .Where(f => f.DesCaseType == (entity.CopyFromDesCaseType ?? entity.DesCaseType ?? "") && f.Systems == entity.CopyFromSystems)
+                    .ToListAsync();
+                if (entity.CopySelectedFields != null)
+                {
+                    var selected = JsonConvert.DeserializeObject<List<FieldsReplaceAllRow>>(entity.CopySelectedFields) ?? new List<FieldsReplaceAllRow>();
+                    var selectedKeys = selected.Select(s => (s.FromField ?? "") + "" + (s.ToField ?? "")).ToHashSet();
+                    sourceFields = sourceFields.Where(f => selectedKeys.Contains((f.FromField ?? "") + "" + (f.ToField ?? ""))).ToList();
+                }
+                if (!sourceFields.Any())
+                    return new JsonBadRequest("Select at least one field to copy.");
+                foreach (var f in sourceFields)
+                {
+                    await _repository.Database.ExecuteSqlRawAsync(
+                        "INSERT INTO tblPatDesCaseTypeFields (DesCaseType, FromField, ToField, Systems) VALUES (@p0, @p1, @p2, @p3)",
+                        entity.DesCaseType ?? "", f.FromField ?? "", f.ToField ?? "", newSystems);
+                }
             }
             else if (isNewRecord)
             {

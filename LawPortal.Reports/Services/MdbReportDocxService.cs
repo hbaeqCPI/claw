@@ -58,6 +58,7 @@ namespace LawPortal.Reports.Services
 
                 var title = comp.IsPatent ? "Patent Law Update" : "Trademark Law Update";
                 var headerRefId = AddRunningHeader(mainPart, title);
+                var footerRefId = AddPageNumberFooter(mainPart);
 
                 var pfx = comp.IsPatent ? "tblPat" : "tblTmk";
                 var dueT = $"{pfx}CountryDue";
@@ -91,9 +92,10 @@ namespace LawPortal.Reports.Services
                 WriteCountryLawAddedModified(comp, year, qtr, clT, dueT, expT, expDelT);
                 WriteCountryLawDeleted(comp, clT);
                 WriteOrphanLawActions(comp, clT, dueT, expT, expDelT);
+                WriteOrphanExpirations(comp, clT, expT, expDelT);
 
                 // Final section properties (page size / margins / running header).
-                _body.With(SectionProperties(headerRefId));
+                _body.With(SectionProperties(headerRefId, footerRefId));
                 mainPart.Document.Save();
             }
             return ms.ToArray();
@@ -102,10 +104,11 @@ namespace LawPortal.Reports.Services
         // ═══════════════════════════════════════════════════════════════
         // SECTION / HEADER
         // ═══════════════════════════════════════════════════════════════
-        private static SectionProperties SectionProperties(string headerRefId)
+        private static SectionProperties SectionProperties(string headerRefId, string footerRefId)
         {
             var sect = new SectionProperties();
             sect.With(new HeaderReference { Type = HeaderFooterValues.Default, Id = headerRefId });
+            sect.With(new FooterReference { Type = HeaderFooterValues.Default, Id = footerRefId });
             sect.With(new PageSize { Width = (uint)PageW, Height = (uint)PageH });
             sect.With(new PageMargin
             {
@@ -132,6 +135,41 @@ namespace LawPortal.Reports.Services
             headerPart.Header = new Header(p);
             headerPart.Header.Save();
             return mainPart.GetIdOfPart(headerPart);
+        }
+
+        // Centered "Page X of Y" at the bottom of every page (PAGE / NUMPAGES fields,
+        // so Word fills in the numbers when the document is opened or printed).
+        private static string AddPageNumberFooter(MainDocumentPart mainPart)
+        {
+            var footerPart = mainPart.AddNewPart<FooterPart>();
+            var p = new Paragraph(new ParagraphProperties(new Justification { Val = JustificationValues.Center }));
+            // Every run (field markers included) carries the same small black formatting;
+            // Word re-renders the field result from the field-code run's properties, so
+            // leaving those bare made the numbers come out large.
+            const float FooterSize = 8;
+            const string FooterColor = "000000";
+            Run Styled(OpenXmlElement child)
+            {
+                var r = Run("", size: FooterSize, color: FooterColor);
+                r.RemoveAllChildren<Text>();
+                r.With(child);
+                return r;
+            }
+            void Field(string instr, string placeholder)
+            {
+                p.With(Styled(new FieldChar { FieldCharType = FieldCharValues.Begin }));
+                p.With(Styled(new FieldCode($" {instr} ") { Space = SpaceProcessingModeValues.Preserve }));
+                p.With(Styled(new FieldChar { FieldCharType = FieldCharValues.Separate }));
+                p.With(Run(placeholder, size: FooterSize, color: FooterColor));
+                p.With(Styled(new FieldChar { FieldCharType = FieldCharValues.End }));
+            }
+            p.With(Run("Page ", size: FooterSize, color: FooterColor));
+            Field("PAGE", "1");
+            p.With(Run(" of ", size: FooterSize, color: FooterColor));
+            Field("NUMPAGES", "1");
+            footerPart.Footer = new Footer(p);
+            footerPart.Footer.Save();
+            return mainPart.GetIdOfPart(footerPart);
         }
 
         // ═══════════════════════════════════════════════════════════════
@@ -666,6 +704,29 @@ namespace LawPortal.Reports.Services
                 Run($"{caseType} - {CD(caseType)}", bold: true, italic: true, size: 11, hl: isNewBlock))));
             AddTbl(hdr);
 
+            // Settings first, right under the Country / Case Type header: Country Law
+            // columns the block doesn't otherwise show (flags, labels). Without this a
+            // block whose only change is e.g. Calc Exp Before Issue has nothing highlighted.
+            if (!isNewBlock && H(comp, clT))
+            {
+                var clMod = comp.TableDiffs[clT].ModifiedRows
+                    .FirstOrDefault(r => G(r, "Country") == country && G(r, "CaseType") == caseType);
+                if (clMod?.OldValues != null)
+                {
+                    var settingChanges = clMod.ChangedColumns
+                        .Where(c => !string.Equals(c, "Remarks", StringComparison.OrdinalIgnoreCase))
+                        .OrderBy(c => c)
+                        .Select(c => $"{CountryLawLabel(c)}: {YesNo(clMod.OldValues.TryGetValue(c, out var o) ? o?.ToString() : "")} → {YesNo(G(clMod, c))}")
+                        .ToList();
+                    if (settingChanges.Any())
+                    {
+                        _body.With(Para(spaceBeforePt: 6).With(Run("Settings Changed", bold: true, size: 10, underline: true)));
+                        foreach (var s in settingChanges)
+                            _body.With(Para(spaceBeforePt: 2, indentPt: 20).With(Run(s, size: 9, hl: true)));
+                    }
+                }
+            }
+
             if (expT != null && H(comp, expT))
             {
                 var ed = comp.TableDiffs[expT];
@@ -718,6 +779,7 @@ namespace LawPortal.Reports.Services
                 var cd = comp.TableDiffs[clT];
                 var clRow = cd.AddedRows.Concat(cd.ModifiedRows)
                     .FirstOrDefault(r => G(r, "Country") == country && G(r, "CaseType") == caseType);
+
                 if (clRow != null && !string.IsNullOrWhiteSpace(G(clRow, "Remarks")))
                 {
                     _body.With(Para(spaceBeforePt: 8).With(Run("Law Highlights", bold: true, size: 10, underline: true)));
@@ -741,6 +803,28 @@ namespace LawPortal.Reports.Services
             }
         }
 
+        private static string CountryLawLabel(string col) => col switch
+        {
+            "CalcExpirBeforeIssue" => "Calculate Expiration Before Issue",
+            "AutoGenDesCtry" => "Auto Generate Designated Country",
+            "AutoUpdtDesPatRecs" => "Auto Update Designated Patent Records",
+            "AutoUpdtDesTmkRecs" => "Auto Update Designated Trademark Records",
+            "LabelTaxSched" => "Label Tax Schedule",
+            "Agent" => "Agent",
+            _ => System.Text.RegularExpressions.Regex.Replace(col, "(?<=[a-z])(?=[A-Z])", " ")
+        };
+
+        // Yr / Mo / Dy of an expiration or tax term, spaced apart so the three
+        // numbers read as separate values ("25    6    0", not "25 6 0").
+        private static string Terms(RowDiff r) => $"{G(r, "Yr")}     {G(r, "Mo")}     {G(r, "Dy")}";
+
+        private static string YesNo(string? v) => v switch
+        {
+            null or "" => "(blank)",
+            _ when bool.TryParse(v, out var b) => b ? "Yes" : "No",
+            _ => v
+        };
+
         // Expiration & Tax Terms table (headers aligned to the data columns:
         // Type, Based On, Terms (y-m), Effective For, from, to).
         private void WriteExpTable(List<RowDiff> rows, string mode)
@@ -759,7 +843,7 @@ namespace LawPortal.Reports.Services
                 // day-only change registers as "Modified"; leaving it off the
                 // display (previously "y-m") rendered that row with no highlighted
                 // cell, making a real change look like an unchanged row.
-                var terms = $"{G(row, "Yr")} {G(row, "Mo")} {G(row, "Dy")}";
+                var terms = Terms(row);
                 var eff = G(row, "EffBasedOn");
                 var from = FD(row, "EffStartDate");
                 var to = FD(row, "EffEndDate");
@@ -844,6 +928,60 @@ namespace LawPortal.Reports.Services
             AddTbl(tbl);
         }
 
+        // ═══════════════════════════════════════════════════════════════
+        // ORPHAN EXPIRATION / TAX TERMS
+        // Expiration changes for a Country/Case Type that has no Country Law block
+        // (its Country Law row didn't change) — otherwise they'd appear nowhere.
+        // ═══════════════════════════════════════════════════════════════
+        private void WriteOrphanExpirations(MdbComparisonResult comp, string clT, string? expT, string? expDelT)
+        {
+            var fullBlockKeys = CountryLawBlockKeys(comp, clT, expT, expDelT);
+            bool IsOrphan(RowDiff r) => !fullBlockKeys.Contains((G(r, "Country"), G(r, "CaseType")));
+
+            var expCols = new[] { "Type", "BasedOn", "Yr", "Mo", "Dy", "EffBasedOn", "EffStartDate", "EffEndDate" };
+            var add = expT != null && H(comp, expT) ? comp.TableDiffs[expT].AddedRows.Where(IsOrphan).ToList() : new();
+            var mod = expT != null && H(comp, expT)
+                ? comp.TableDiffs[expT].ModifiedRows.Where(IsOrphan).Where(r => expCols.Any(c => r.ChangedColumns.Contains(c))).ToList()
+                : new();
+            // Deleted terms are rows added to the ExpDelete table (same as inside a block)
+            var del = expDelT != null && H(comp, expDelT) ? comp.TableDiffs[expDelT].AddedRows.Where(IsOrphan).ToList() : new();
+            if (!add.Any() && !mod.Any() && !del.Any()) return;
+
+            EnsureOrphanBreak();
+            var title = _isR8Plus ? "Other Expiration Term Changes" : "Other Expiration and Tax Term Changes";
+            _body.With(Para(spaceBeforePt: 12).With(Run(title, bold: true, size: 12, underline: true)));
+            _body.With(Para(spaceBeforePt: 4).With(Run("The following expiration changes have no corresponding Law Highlights changes.", size: 9)));
+
+            var tbl = NewTable(new float[] { 17, 7, 11, 14, 11, 14, 13, 13 }, 0, black: false, LightGray, spaceBeforePt: 6);
+            foreach (var h in new[] { "Country", "Case", "Type", "Based On", "Terms (y-m-d)", "Effective For", "from", "to" })
+                tbl.Add(Cell(HdrBg, null, CellPara(Run(h, bold: true, size: 8))));
+
+            void Row(RowDiff r, string mode)
+            {
+                bool isDel = mode == "del", isAdd = mode == "add";
+                bool Ch(params string[] cols) => isAdd || (mode == "mod" && cols.Any(c => r.ChangedColumns.Contains(c)));
+                void C(string v, bool highlight)
+                {
+                    var run = isDel ? Run(v ?? "", size: 8, strike: true, color: Red) : Run(v ?? "", size: 8);
+                    tbl.Add(Cell(highlight && !isDel ? Yellow : null, null, CellPara(run)));
+                }
+                C($"{CN(G(r, "Country"))} ({G(r, "Country")})", false);
+                C(G(r, "CaseType"), false);
+                C(G(r, "Type"), Ch("Type"));
+                C(G(r, "BasedOn"), Ch("BasedOn"));
+                C(Terms(r), Ch("Yr", "Mo", "Dy"));
+                C(G(r, "EffBasedOn"), Ch("EffBasedOn"));
+                C(FD(r, "EffStartDate"), Ch("EffStartDate"));
+                C(FD(r, "EffEndDate"), Ch("EffEndDate"));
+            }
+
+            IEnumerable<RowDiff> Sort(List<RowDiff> rows) => rows.OrderBy(r => CN(G(r, "Country"))).ThenBy(r => G(r, "CaseType")).ThenBy(r => G(r, "Type"));
+            foreach (var r in Sort(add)) Row(r, "add");
+            foreach (var r in Sort(mod)) Row(r, "mod");
+            foreach (var r in Sort(del)) Row(r, "del");
+            AddTbl(tbl);
+        }
+
         private void EnsureOrphanBreak()
         {
             if (_orphanBreakAdded) return;
@@ -866,12 +1004,253 @@ namespace LawPortal.Reports.Services
         // ═══════════════════════════════════════════════════════════════
         // INLINE REMARKS DIFF (word-level, same algorithm as the PDF service)
         // ═══════════════════════════════════════════════════════════════
+        // Added words: yellow + underline. Removed words: red strikethrough, placed
+        // where they used to be — otherwise a deletion-only edit renders as plain text.
         private Paragraph InlineDiff(string oldText, string newText)
         {
             var p = new Paragraph();
-            foreach (var seg in WordDiffSegments(oldText, newText))
-                p.With(seg.changed ? Run(seg.text, size: 9, hl: true, underline: true) : Run(seg.text, size: 9));
+            foreach (var (text, kind) in WordDiffWithDeletions(oldText, newText))
+                p.With(kind switch
+                {
+                    1 => Run(text, size: 9, hl: true, underline: true),
+                    2 => Run(text, size: 9, strike: true, color: Red),
+                    _ => Run(text, size: 9)
+                });
             return p;
+        }
+
+        // kind: 0 = unchanged, 1 = added, 2 = removed.
+        //
+        // Move-aware word diff. Text that is still anywhere in the new remark is never
+        // shown as deleted — even if it moved to another paragraph, or lines were
+        // merged/split (e.g. "Opposition:" + "Within 3 months…" becoming one line).
+        //  1. Phrases of 5+ words common to both sides are matched wherever they are
+        //     (longest first), ignoring line breaks.
+        //  2. Whole old lines of 1-3 words ("Use:", "Duration:") are matched to the same
+        //     words anywhere in the new text.
+        //  3. Between in-order matches, the remaining words are aligned with an LCS
+        //     (picks up small edits inside a sentence). Isolated common words ("the",
+        //     "of") only count when the two stretches are mostly alike, so unrelated
+        //     sentences don't get sprinkled with matches.
+        // The new text is rendered in its own layout: matched words plain, unmatched
+        // words highlighted, and each run of removed old words struck through as one
+        // block just before the added text that replaces it.
+        internal static List<(string text, int kind)> WordDiffWithDeletions(string? oldText, string? newText)
+        {
+            var result = new List<(string text, int kind)>();
+            void Add(string t, int kind)
+            {
+                if (t.Length == 0) return;
+                if (result.Count > 0 && result[^1].kind == kind) result[^1] = (result[^1].text + t, kind);
+                else result.Add((t, kind));
+            }
+            static string Clean(string? s) => (s ?? "").Replace("\r\n", "\n").Replace("\r", "\n");
+            static string CollapseBlank(string s) => System.Text.RegularExpressions.Regex.Replace(s, @"\s*\n\s*", "\n");
+
+            var oTok = Tokenize(Clean(oldText));
+            var nTok = Tokenize(Clean(newText));
+            var oW = Enumerable.Range(0, oTok.Count).Where(i => !string.IsNullOrWhiteSpace(oTok[i])).ToList();
+            var nW = Enumerable.Range(0, nTok.Count).Where(i => !string.IsNullOrWhiteSpace(nTok[i])).ToList();
+            var o = oW.Select(i => oTok[i]).ToList();
+            var n = nW.Select(i => nTok[i]).ToList();
+
+            if (n.Count == 0) { Add(CollapseBlank(string.Concat(oTok)).Trim(), 2); return result; }
+            if (o.Count == 0) { Add(string.Concat(nTok), 1); return result; }
+
+            var oMatch = Enumerable.Repeat(-1, o.Count).ToArray(); // old word -> new word
+            var nMatch = Enumerable.Repeat(-1, n.Count).ToArray(); // new word -> old word
+            void Link(int oi, int ni) { oMatch[oi] = ni; nMatch[ni] = oi; }
+            static int[] LineIds(List<string> tok, List<int> words)
+            {
+                var ids = new int[words.Count];
+                for (int k = 1; k < words.Count; k++)
+                    ids[k] = ids[k - 1] + (LineBreakBetween(tok, words[k - 1], words[k]) ? 1 : 0);
+                return ids;
+            }
+            var oLine = LineIds(oTok, oW);
+            var nLine = LineIds(nTok, nW);
+
+            // ── 1) longest common phrases, anywhere ────────────────────────
+            const int MinPhrase = 5;
+            while (true)
+            {
+                int best = 0, bestO = -1, bestN = -1;
+                var prev = new int[n.Count + 1];
+                var cur = new int[n.Count + 1];
+                for (int i = 0; i < o.Count; i++)
+                {
+                    for (int j = 0; j < n.Count; j++)
+                    {
+                        // A phrase never crosses a line break on either side, so a long
+                        // tail ("…registration. / Renewal Requirements: …") can't steal
+                        // the last word of a line that belongs with a different line.
+                        bool same = oMatch[i] < 0 && nMatch[j] < 0 && o[i] == n[j];
+                        bool cont = i > 0 && j > 0 && oLine[i] == oLine[i - 1] && nLine[j] == nLine[j - 1];
+                        cur[j + 1] = same ? (cont ? prev[j] + 1 : 1) : 0;
+                        if (cur[j + 1] > best) { best = cur[j + 1]; bestO = i; bestN = j; }
+                    }
+                    (prev, cur) = (cur, prev);
+                }
+                if (best < MinPhrase) break;
+                for (int k = 0; k < best; k++) Link(bestO - k, bestN - k);
+            }
+
+            // ── 2) short whole old lines (headings like "Use:") ────────────
+            {
+                int start = 0;
+                for (int w = 0; w <= o.Count; w++)
+                {
+                    bool lineEnd = w == o.Count || (w > 0 && LineBreakBetween(oTok, oW[w - 1], oW[w]));
+                    if (!lineEnd || w == 0) continue;
+                    int len = w - start;
+                    if (len <= 3 && Enumerable.Range(start, len).All(k => oMatch[k] < 0))
+                    {
+                        for (int j = 0; j + len <= n.Count; j++)
+                        {
+                            if (Enumerable.Range(0, len).All(k => nMatch[j + k] < 0 && n[j + k] == o[start + k]))
+                            {
+                                for (int k = 0; k < len; k++) Link(start + k, j + k);
+                                break;
+                            }
+                        }
+                    }
+                    start = w;
+                }
+            }
+
+            // ── 3) fill gaps between in-order matches with an LCS ──────────
+            {
+                var anchors = Enumerable.Range(0, n.Count).Where(j => nMatch[j] >= 0)
+                    .Select(j => (oi: nMatch[j], ni: j)).ToList();
+                var bounds = new List<(int oi, int ni)> { (-1, -1) };
+                foreach (var a in anchors) if (a.oi > bounds[^1].oi) bounds.Add(a);
+                bounds.Add((o.Count, n.Count));
+                for (int b = 0; b + 1 < bounds.Count; b++)
+                {
+                    var (o1, n1) = bounds[b];
+                    var (o2, n2) = bounds[b + 1];
+                    var go = Enumerable.Range(o1 + 1, Math.Max(0, o2 - o1 - 1)).Where(i => oMatch[i] < 0).ToList();
+                    var gn = Enumerable.Range(n1 + 1, Math.Max(0, n2 - n1 - 1)).Where(j => nMatch[j] < 0).ToList();
+                    if (go.Count == 0 || gn.Count == 0) continue;
+                    // Align on words with trailing punctuation ignored ("years" ~ "years."),
+                    // but only link words that are identical — a punctuation change still
+                    // shows as an edit, it just no longer breaks the alignment.
+                    static string Loose(string w) => w.TrimEnd('.', ',', ';', ':', ')');
+                    var m = LcsMatch(go.Select(i => Loose(o[i])).ToList(), gn.Select(j => Loose(n[j])).ToList());
+                    int common = m.Count(x => x >= 0);
+                    bool alike = (double)common / Math.Max(go.Count, gn.Count) >= 0.5;
+                    for (int j = 0; j < m.Length; j++)
+                    {
+                        if (m[j] < 0) continue;
+                        if (!alike)
+                        {
+                            // keep only runs of 3+ consecutive matches
+                            int s = j, e = j;
+                            while (s > 0 && m[s - 1] >= 0 && m[s - 1] == m[s] - 1) s--;
+                            while (e < m.Length - 1 && m[e + 1] >= 0 && m[e + 1] == m[e] + 1) e++;
+                            if (e - s + 1 < 3) continue;
+                        }
+                        if (o[go[m[j]]] == n[gn[j]]) Link(go[m[j]], gn[j]);
+                    }
+                }
+            }
+
+            // ── place each run of removed old words ────────────────────────
+            var delAt = new SortedDictionary<int, List<(int from, int to)>>(); // new-word index -> old runs
+            for (int i = 0; i < o.Count;)
+            {
+                if (oMatch[i] >= 0) { i++; continue; }
+                int a = i;
+                while (i < o.Count && oMatch[i] < 0) i++;
+                int b = i - 1;
+
+                int at;
+                int next = Enumerable.Range(b + 1, o.Count - b - 1).FirstOrDefault(k => oMatch[k] >= 0, -1);
+                int prevM = a > 0 ? Enumerable.Range(0, a).LastOrDefault(k => oMatch[k] >= 0, -1) : -1;
+                if (next >= 0)
+                {
+                    // before the added text that leads up to the next surviving word
+                    at = oMatch[next];
+                    while (at > 0 && nMatch[at - 1] < 0) at--;
+                }
+                else if (prevM >= 0) at = oMatch[prevM] + 1;
+                else at = 0;
+                if (!delAt.TryGetValue(at, out var list)) delAt[at] = list = new List<(int, int)>();
+                list.Add((a, b));
+            }
+
+            string OldRunText(int a, int b) =>
+                CollapseBlank(string.Concat(oTok.Skip(oW[a]).Take(oW[b] - oW[a] + 1)));
+            bool OldRunStartsLine(int a) => a == 0 || LineBreakBetween(oTok, oW[a - 1], oW[a]);
+
+            void EmitDeleted(int at, bool atLineStart)
+            {
+                if (!delAt.TryGetValue(at, out var runs)) return;
+                foreach (var (a, b) in runs.OrderBy(r => r.from))
+                {
+                    if (at == n.Count && result.Count > 0)
+                    {
+                        // trailing deletion: own line if it was its own line before
+                        bool endsWithNl = result[^1].text.EndsWith("\n");
+                        if (!endsWithNl) Add(OldRunStartsLine(a) ? "\n" : " ", 0);
+                        Add(OldRunText(a, b), 2);
+                    }
+                    else
+                    {
+                        Add(OldRunText(a, b), 2);
+                        // Own line only when the removed words were a whole line's tail
+                        // ("The state union" → "The State Union …" stays inline).
+                        bool endedLine = b == o.Count - 1 || LineBreakBetween(oTok, oW[b], oW[b + 1]);
+                        Add(atLineStart && endedLine ? "\n" : " ", 0);
+                    }
+                }
+            }
+
+            // ── render the new text ───────────────────────────────────────
+            int wIdx = 0;
+            for (int t = 0; t < nTok.Count; t++)
+            {
+                var tok = nTok[t];
+                if (string.IsNullOrWhiteSpace(tok))
+                {
+                    bool prevAdded = wIdx > 0 && nMatch[wIdx - 1] < 0;
+                    bool nextAdded = wIdx < n.Count && nMatch[wIdx] < 0 && !delAt.ContainsKey(wIdx);
+                    Add(tok, prevAdded && nextAdded && !tok.Contains('\n') ? 1 : 0);
+                    continue;
+                }
+                bool lineStart = t == 0 || nTok[t - 1].Contains('\n');
+                EmitDeleted(wIdx, lineStart);
+                Add(tok, nMatch[wIdx] < 0 ? 1 : 0);
+                wIdx++;
+            }
+            EmitDeleted(n.Count, false);
+            return result;
+        }
+
+        private static bool LineBreakBetween(List<string> tokens, int fromTok, int toTok)
+        {
+            for (int t = fromTok + 1; t < toTok; t++)
+                if (tokens[t].Contains('\n')) return true;
+            return false;
+        }
+
+        // LCS alignment: for each b index, the matched a index (-1 = unmatched).
+        private static int[] LcsMatch(List<string> a, List<string> b)
+        {
+            int n = a.Count, m = b.Count;
+            var match = Enumerable.Repeat(-1, m).ToArray();
+            if (n == 0 || m == 0) return match;
+            var dp = new int[n + 1, m + 1];
+            for (int i = n - 1; i >= 0; i--)
+                for (int j = m - 1; j >= 0; j--)
+                    dp[i, j] = a[i] == b[j] ? dp[i + 1, j + 1] + 1 : Math.Max(dp[i + 1, j], dp[i, j + 1]);
+            for (int i = 0, j = 0; i < n && j < m;)
+            {
+                if (a[i] == b[j]) { match[j] = i; i++; j++; }
+                else if (dp[i + 1, j] >= dp[i, j + 1]) i++;
+                else j++;
+            }
+            return match;
         }
 
         private static List<(string text, bool changed)> WordDiffSegments(string? oldText, string? newText)
