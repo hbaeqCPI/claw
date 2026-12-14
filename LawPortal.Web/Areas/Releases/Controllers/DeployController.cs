@@ -174,11 +174,18 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                     : docsQuery.Where(d => d.DocFile.FileExt != "mdb");
 
                 var docs = await docsQuery
-                    .Select(d => new { d.DocId, d.DocName })
+                    .Select(d => new { d.DocId, d.DocName, d.DocFile.FileExt })
                     .ToListAsync();
 
                 foreach (var doc in docs)
                 {
+                    // Show the file extension (e.g. ".pdf" vs ".docx") so same-named
+                    // reports can be told apart; DocName is stored without it.
+                    var ext = (doc.FileExt ?? "").Trim().TrimStart('.');
+                    var displayName = string.IsNullOrEmpty(ext) ||
+                                      (doc.DocName ?? "").EndsWith("." + ext, StringComparison.OrdinalIgnoreCase)
+                        ? doc.DocName
+                        : $"{doc.DocName}.{ext}";
                     // Filename convention: docs containing "Pat" belong on the
                     // Pat side; everything else (typically "Tmk"-named) on the
                     // Tmk side. Matches the existing GetCompareMdbFiles logic.
@@ -187,7 +194,7 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                     {
                         // When merging multiple system types, prefix with the tag so
                         // the user can tell which release a doc came from.
-                        var text = multiTag ? $"[{rel.SystemType}] {doc.DocName}" : doc.DocName;
+                        var text = multiTag ? $"[{rel.SystemType}] {displayName}" : displayName;
                         results.Add(new { doc.DocId, Text = text });
                     }
                 }

@@ -199,10 +199,6 @@ public class MdbGenerator
     private static bool IsR4(string systemType) =>
         systemType.Equals("R4", StringComparison.OrdinalIgnoreCase);
 
-    // R4 MDBs are named YYYY_Q#_Pat / YYYY_Q#_Tmk (e.g. 2026_Q4_Pat.mdb).
-    private static string GetR4MdbBaseName(string year, string qNum, bool isPat) =>
-        $"{year}_Q{qNum}_{(isPat ? "Pat" : "Tmk")}";
-
     private static string GetPatMdbBaseName(string systemType, string prefix)
     {
         if (systemType.Equals("PatR8-10", StringComparison.OrdinalIgnoreCase))
@@ -250,7 +246,7 @@ public class MdbGenerator
 
         if (_config.GeneratePatent)
         {
-            var baseName = IsR4(systemType) ? GetR4MdbBaseName(yr, qNum, true) : GetPatMdbBaseName(systemType, prefix);
+            var baseName = GetPatMdbBaseName(systemType, prefix);
             var path = Path.Combine(_config.OutputFolder, $"{baseName}.mdb");
             if (File.Exists(path)) File.Delete(path);
             await GenerateMdb(path, GetPatentTables(systemType), selectedSystems, systemType, lawUpdateYear, lawUpdateQuarter);
@@ -259,7 +255,7 @@ public class MdbGenerator
 
         if (_config.GenerateTrademark)
         {
-            var baseName = IsR4(systemType) ? GetR4MdbBaseName(yr, qNum, false) : GetTmkMdbBaseName(systemType, prefix);
+            var baseName = GetTmkMdbBaseName(systemType, prefix);
             var path = Path.Combine(_config.OutputFolder, $"{baseName}.mdb");
             if (File.Exists(path)) File.Delete(path);
             await GenerateMdb(path, GetTrademarkTables(systemType), selectedSystems, systemType, lawUpdateYear, lawUpdateQuarter);
