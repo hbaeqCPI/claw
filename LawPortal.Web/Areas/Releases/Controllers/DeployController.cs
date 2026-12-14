@@ -1095,24 +1095,30 @@ namespace LawPortal.Web.Areas.Releases.Controllers
 
                 bool isPat = side.Equals("pat", StringComparison.OrdinalIgnoreCase);
 
-                // Each job: (docId, relative subfolder path matching the UI label)
+                // Each job: (docId, relative subfolder path matching the UI label,
+                // name the file is published under — {year}/{q} placeholders, no
+                // extension). The MFT name is built from the slot, never taken from
+                // the stored document, so a regenerated "... (1)" copy or a manually
+                // uploaded file with any name still lands under the published name
+                // (the one tblLawUpdates' download URLs point at).
                 var jobs = isPat
-                    ? new (int? DocId, string SubPath)[]
+                    ? new (int? DocId, string SubPath, string NameTemplate)[]
                     {
-                        (record.PatVer9And10LawDocId, @"LawDocs\Pat\Ver9and10"),
-                        (record.PatVer9And10MdbId,    @"Mdbs\Pat\Ver9and10"),
-                        (record.PatR5MdbId,           @"Mdbs\Pat\R5"),
-                        (record.PatR8LawDocId,        @"LawDocs\Pat\R8"),
-                        (record.PatR8MdbId,           @"Mdbs\Pat\R8"),
+                        (record.PatVer9And10LawDocId, @"LawDocs\Pat\Ver9and10", "{year}_{q}_Pat2000"),
+                        (record.PatVer9And10MdbId,    @"Mdbs\Pat\Ver9and10",    "{year}_{q}_Patlaw9"),
+                        (record.PatR5MdbId,           @"Mdbs\Pat\R5",           "{year}_{q}_patlaw9"),
+                        (record.PatR8LawDocId,        @"LawDocs\Pat\R8",        "PatentR8_{year}_{q}"),
+                        (record.PatR8MdbId,           @"Mdbs\Pat\R8",           "{year}_{q}_patlaw10"),
                     }
-                    : new (int? DocId, string SubPath)[]
+                    : new (int? DocId, string SubPath, string NameTemplate)[]
                     {
-                        (record.TmkVer9And10LawDocId, @"LawDocs\Tmk\Ver9and10"),
-                        (record.TmkVer9And10MdbId,    @"Mdbs\Tmk\Ver9and10"),
-                        (record.TmkR5MdbId,           @"Mdbs\Tmk\R5"),
-                        (record.TmkR9LawDocId,        @"LawDocs\Tmk\R9"),
-                        (record.TmkR9MdbId,           @"Mdbs\Tmk\R9"),
+                        (record.TmkVer9And10LawDocId, @"LawDocs\Tmk\Ver9and10", "{year}_{q}_Tmk2000"),
+                        (record.TmkVer9And10MdbId,    @"Mdbs\Tmk\Ver9and10",    "{year}_{q}_TmkLaw9"),
+                        (record.TmkR5MdbId,           @"Mdbs\Tmk\R5",           "{year}_{q}_TmkLaw9"),
+                        (record.TmkR9LawDocId,        @"LawDocs\Tmk\R9",        "{year}_{q}_TmkR9"),
+                        (record.TmkR9MdbId,           @"Mdbs\Tmk\R9",           "{year}_{q}_TmkLaw10"),
                     };
+                var pushQuarter = ParseQuarterNumber(record.Quarter);
 
                 var emptyCount = jobs.Count(j => j.DocId == null);
                 if (emptyCount > 0)
@@ -1121,7 +1127,7 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                 // Resolve every selected document to a local file path (downloading
                 // from blob storage to a temp file if needed) before we hit MOVEit.
                 var resolvedJobs = new List<(string LocalPath, string FileName, string SubPath)>();
-                foreach (var (docId, subPath) in jobs)
+                foreach (var (docId, subPath, nameTemplate) in jobs)
                 {
                     var doc = await _documentService.GetDocumentById(docId!.Value);
                     if (doc == null || !doc.FileId.HasValue)
@@ -1136,9 +1142,13 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                     if (string.IsNullOrEmpty(localPath) || !System.IO.File.Exists(localPath))
                         throw new Exception($"File not found on disk: {doc.DocName}");
 
-                    var fileName = !string.IsNullOrEmpty(file.UserFileName)
-                        ? file.UserFileName
-                        : doc.DocName + (string.IsNullOrEmpty(file.FileExt) ? "" : "." + file.FileExt);
+                    // Keep the selected file's own extension (pdf/docx for LawDocs,
+                    // mdb for MDBs); the base name always comes from the slot.
+                    var ext = (file.FileExt ?? "").Trim().TrimStart('.');
+                    if (string.IsNullOrEmpty(ext))
+                        ext = Path.GetExtension(file.UserFileName ?? "").TrimStart('.');
+                    var fileName = ApplyLawUpdatePlaceholders(nameTemplate, record.Year, pushQuarter)
+                                   + (string.IsNullOrEmpty(ext) ? "" : "." + ext.ToLowerInvariant());
 
                     resolvedJobs.Add((localPath, fileName, subPath));
                 }
