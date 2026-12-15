@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -611,9 +612,14 @@ namespace LawPortal.Web.Areas.Releases.Controllers
             psi.ArgumentList.Add(mdbPath);
 
             using var process = Process.Start(psi) ?? throw new Exception("Failed to start LawPortal.Mdb.exe");
-            var stdout = await process.StandardOutput.ReadToEndAsync();
-            var stderr = await process.StandardError.ReadToEndAsync();
+            // Drain both pipes at once: reading stdout to the end first can hang
+            // forever if the sidecar fills the stderr buffer while we wait.
+            var stdoutTask = process.StandardOutput.ReadToEndAsync();
+            var stderrTask = process.StandardError.ReadToEndAsync();
+            await Task.WhenAll(stdoutTask, stderrTask);
             await process.WaitForExitAsync();
+            var stdout = stdoutTask.Result;
+            var stderr = stderrTask.Result;
 
             if (string.IsNullOrWhiteSpace(stdout))
                 throw new Exception($"MDB reader returned no data (exit {process.ExitCode}). stderr: {stderr}");
@@ -675,13 +681,17 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                 var insertCols = mdbCols.Concat(extraNotNullCols).ToList();
                 if (insertCols.Count == 0) continue;
 
-                var colList = string.Join(", ", insertCols.Select(c => $"[{c}]"));
-                var paramList = string.Join(", ", insertCols.Select((c, i) => $"@p{i}"));
-                var insertSql = $"INSERT INTO [dbo].[{targetTable.Replace("]", "]]")}] ({colList}) VALUES ({paramList})";
+                // Bulk-load instead of one INSERT per row: the six MDBs hold ~120k
+                // rows, and per-row round trips took minutes against production
+                // SQL, past the request timeout. Values are pre-typed in C# so the
+                // bulk copy doesn't rely on implicit string→date/number coercion.
+                var table = new DataTable();
+                foreach (var col in insertCols)
+                    table.Columns.Add(col, ClrTypeForSqlType(targetColInfo[col].DataType));
 
                 foreach (var row in rows)
                 {
-                    using var ins = new SqlCommand(insertSql, conn);
+                    var values = new object[insertCols.Count];
                     for (int i = 0; i < insertCols.Count; i++)
                     {
                         var col = insertCols[i];
@@ -716,12 +726,71 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                         else
                             finalValue = raw;
 
-                        ins.Parameters.AddWithValue($"@p{i}", finalValue);
+                        values[i] = CoerceForColumn(finalValue, table.Columns[i].DataType);
                     }
-                    await ins.ExecuteNonQueryAsync();
+                    table.Rows.Add(values);
+                }
+
+                using (var bulk = new SqlBulkCopy(conn, SqlBulkCopyOptions.KeepNulls | SqlBulkCopyOptions.TableLock, null))
+                {
+                    bulk.DestinationTableName = $"[dbo].[{targetTable.Replace("]", "]]")}]";
+                    bulk.BulkCopyTimeout = 0;
+                    bulk.BatchSize = 5000;
+                    // Destination names are matched case-sensitively, and MDB column
+                    // names don't always share SQL's casing — map to SQL's own name.
+                    foreach (var col in insertCols)
+                        bulk.ColumnMappings.Add(col, targetColInfo[col].Name);
+                    await bulk.WriteToServerAsync(table);
                 }
             }
             return populated;
+        }
+
+        // CLR type a DataTable column needs for SqlBulkCopy into this SQL type.
+        private static Type ClrTypeForSqlType(string sqlType) => (sqlType ?? "").ToLowerInvariant() switch
+        {
+            "bit" => typeof(bool),
+            "tinyint" => typeof(byte),
+            "smallint" => typeof(short),
+            "int" => typeof(int),
+            "bigint" => typeof(long),
+            "decimal" or "numeric" or "money" or "smallmoney" => typeof(decimal),
+            "float" => typeof(double),
+            "real" => typeof(float),
+            "date" or "datetime" or "datetime2" or "smalldatetime" => typeof(DateTime),
+            "datetimeoffset" => typeof(DateTimeOffset),
+            "time" => typeof(TimeSpan),
+            "uniqueidentifier" => typeof(Guid),
+            _ => typeof(string)
+        };
+
+        // Converts an MDB JSON value (string/long/double/bool) to the column's CLR
+        // type. Dates come from the sidecar as "yyyy-MM-dd HH:mm:ss" strings.
+        private static object CoerceForColumn(object value, Type target)
+        {
+            if (value == null || value is DBNull) return DBNull.Value;
+            if (target.IsInstanceOfType(value)) return value;
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            if (target == typeof(string)) return Convert.ToString(value, inv) ?? "";
+            if (target == typeof(bool))
+            {
+                if (value is string bs)
+                {
+                    if (bool.TryParse(bs, out var b)) return b;
+                    return double.TryParse(bs, System.Globalization.NumberStyles.Any, inv, out var bn) && bn != 0;
+                }
+                return Convert.ToDouble(value, inv) != 0;
+            }
+            if (target == typeof(DateTime))
+                return value is string ds ? DateTime.Parse(ds, inv) : Convert.ToDateTime(value, inv);
+            if (target == typeof(DateTimeOffset))
+                return DateTimeOffset.Parse(Convert.ToString(value, inv)!, inv);
+            if (target == typeof(TimeSpan))
+                return TimeSpan.Parse(Convert.ToString(value, inv)!, inv);
+            if (target == typeof(Guid))
+                return Guid.Parse(Convert.ToString(value, inv)!);
+            if (value is bool tb) value = tb ? 1 : 0;
+            return Convert.ChangeType(value, target, inv);
         }
 
         // Metadata for one column of a target upd table.
