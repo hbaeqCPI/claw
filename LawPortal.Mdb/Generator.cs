@@ -206,7 +206,7 @@ public class MdbGenerator
         if (systemType.Equals("PatR5-7", StringComparison.OrdinalIgnoreCase))
             return $"{prefix}_patlaw9";
         // R4 (shared Pat/Tmk)
-        return $"{prefix}_Patlaw9";
+        return $"{prefix}_patlaw9";
     }
 
     private static string GetTmkMdbBaseName(string systemType, string prefix)

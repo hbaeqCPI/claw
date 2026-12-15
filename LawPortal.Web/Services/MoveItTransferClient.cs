@@ -21,7 +21,7 @@ namespace LawPortal.Web.Services
     /// deleted) → log out (POST /token/revoke).
     ///
     /// When two selections share the same name (compared case-insensitively — the
-    /// R4 and R5 "law9" MDBs of each side, e.g. "..._Patlaw9.mdb"/"..._patlaw9.mdb"
+    /// R4 and R5 "law9" MDBs of each side, e.g. "..._patlaw9.mdb" (Ver9and10 and R5)
     /// or "..._TmkLaw9.mdb"), they would overwrite each other in one folder, so each
     /// is routed into a generation subfolder ("Ver9and10", "R5", …) taken from its
     /// slot label — created if missing — so both files are preserved.

@@ -1174,7 +1174,7 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                     ? new (int? DocId, string SubPath, string NameTemplate)[]
                     {
                         (record.PatVer9And10LawDocId, @"LawDocs\Pat\Ver9and10", "{year}_{q}_Pat2000"),
-                        (record.PatVer9And10MdbId,    @"Mdbs\Pat\Ver9and10",    "{year}_{q}_Patlaw9"),
+                        (record.PatVer9And10MdbId,    @"Mdbs\Pat\Ver9and10",    "{year}_{q}_patlaw9"),
                         (record.PatR5MdbId,           @"Mdbs\Pat\R5",           "{year}_{q}_patlaw9"),
                         (record.PatR8LawDocId,        @"LawDocs\Pat\R8",        "PatentR8_{year}_{q}"),
                         (record.PatR8MdbId,           @"Mdbs\Pat\R8",           "{year}_{q}_patlaw10"),
