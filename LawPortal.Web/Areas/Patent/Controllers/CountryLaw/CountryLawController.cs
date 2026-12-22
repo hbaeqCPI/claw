@@ -472,6 +472,7 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             if (copyOptions.CopyLawActions)
             {
                 var sourceDues = await _countryLawService.GetCountryDues(srcCountry, srcCaseType);
+                using var idScope = CPIPermanentIdExtensions.BeginIdScope();
                 // one never-reused row ID and CPI Permanent ID per copied action
                 var nextDueId = sourceDues.Count > 0 ? await _repository.Database.ReserveIdsAsync(IdCounters.PatCDueId, sourceDues.Count) : 0;
                 var nextPermId = sourceDues.Count > 0 ? await _repository.Database.ReserveCPIPermanentIdsAsync("Pat", sourceDues.Count) : 0;
@@ -488,11 +489,13 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                     due.LastUpdate = now;
                 }
                 await _countryLawService.AddChildren(sourceDues);
+                idScope.Complete();
             }
 
             if (copyOptions.CopyExpirationTerms)
             {
                 var sourceExps = await _countryLawService.GetCountryExps(srcCountry, srcCaseType);
+                using var expIdScope = CPIPermanentIdExtensions.BeginIdScope();
                 var nextExpId = sourceExps.Count > 0 ? await _repository.Database.ReserveIdsAsync(IdCounters.PatCExpId, sourceExps.Count) : 0;
                 foreach (var exp in sourceExps)
                 {
@@ -502,6 +505,7 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                     exp.Systems = newCountryLaw.Systems;
                 }
                 await _countryLawService.AddChildren(sourceExps);
+                expIdScope.Complete();
             }
 
             if (copyOptions.CopyDesignatedCountries)
@@ -744,6 +748,7 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             }
             // New records get never-reused row IDs and CPI Permanent IDs (not identity columns)
             var addedCount = added.Count();
+            using var idScope = CPIPermanentIdExtensions.BeginIdScope();
             var nextDueId = addedCount > 0 ? await _repository.Database.ReserveIdsAsync(IdCounters.PatCDueId, addedCount) : 0;
             var nextPermId = addedCount > 0 ? await _repository.Database.ReserveCPIPermanentIdsAsync("Pat", addedCount) : 0;
             foreach (var item in added)
@@ -760,6 +765,7 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                 if (string.IsNullOrEmpty(item.Systems)) item.Systems = parentSystems;
             }
             await _countryLawService.UpdateChild(country, caseType, userName, updated, added, deleted);
+            idScope.Complete();
             return Ok();
         }
 
@@ -833,6 +839,7 @@ namespace LawPortal.Web.Areas.Patent.Controllers
 
             // New records get never-reused CExpIds (not an identity column)
             var addedExpCount = added.Count();
+            using var idScope = CPIPermanentIdExtensions.BeginIdScope();
             var nextExpId = addedExpCount > 0 ? await _repository.Database.ReserveIdsAsync(IdCounters.PatCExpId, addedExpCount) : 0;
             var userName = User.GetUserName();
             foreach (var item in added)
@@ -849,6 +856,7 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                 if (string.IsNullOrEmpty(item.Systems)) item.Systems = parentSystems;
             }
             await _countryLawService.UpdateChild(country, caseType, userName, updated, added, deleted);
+            idScope.Complete();
             return Ok();
         }
 

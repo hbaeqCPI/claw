@@ -463,6 +463,7 @@ namespace LawPortal.Web.Areas.Trademark.Controllers
             if (copyOptions.CopyLawActions)
             {
                 var sourceDues = await _countryLawService.GetCountryDues(srcCountry, srcCaseType);
+                using var idScope = CPIPermanentIdExtensions.BeginIdScope();
                 // one never-reused row ID and CPI Permanent ID per copied action
                 var nextDueId = sourceDues.Count > 0 ? await _repository.Database.ReserveIdsAsync(IdCounters.TmkCDueId, sourceDues.Count) : 0;
                 var nextPermId = sourceDues.Count > 0 ? await _repository.Database.ReserveCPIPermanentIdsAsync("Tmk", sourceDues.Count) : 0;
@@ -479,6 +480,7 @@ namespace LawPortal.Web.Areas.Trademark.Controllers
                     due.LastUpdate = now;
                 }
                 await _countryLawService.AddChildren(sourceDues);
+                idScope.Complete();
             }
 
             if (copyOptions.CopyDesignatedCountries)
@@ -702,6 +704,7 @@ namespace LawPortal.Web.Areas.Trademark.Controllers
             }
             // New records get never-reused row IDs and CPI Permanent IDs (not identity columns)
             var addedCount = added.Count();
+            using var idScope = CPIPermanentIdExtensions.BeginIdScope();
             var nextDueId = addedCount > 0 ? await _repository.Database.ReserveIdsAsync(IdCounters.TmkCDueId, addedCount) : 0;
             var nextPermId = addedCount > 0 ? await _repository.Database.ReserveCPIPermanentIdsAsync("Tmk", addedCount) : 0;
             foreach (var item in added)
@@ -718,6 +721,7 @@ namespace LawPortal.Web.Areas.Trademark.Controllers
                 if (string.IsNullOrEmpty(item.Systems)) item.Systems = parentSystems;
             }
             await _countryLawService.UpdateChild(country, caseType, userName, updated, added, deleted);
+            idScope.Complete();
             return Ok();
         }
 

@@ -365,7 +365,9 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                     if (duplicates.Any())
                         return new JsonBadRequest($"The following systems are already assigned to another Country Due record: {string.Join(", ", duplicates)}");
 
-                    // Row ID from the never-reuse counter (not an identity column)
+                    // Row ID and CPI Permanent ID: one above any number used so far (not an identity column).
+                    // The lookup and the insert share one transaction so two users can't get the same number.
+                    using var idScope = CPIPermanentIdExtensions.BeginIdScope();
                     var newCDueId = await _repository.Database.ReserveIdsAsync(IdCounters.PatCDueId);
                     await _repository.Database.ExecuteSqlRawAsync(
                         @"INSERT INTO tblPatCountryDue (CDueId, Country, CaseType, ActionType, ActionDue, BasedOn,
@@ -400,6 +402,7 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                         });
 
                     entity.CDueId = newCDueId;
+                    idScope.Complete();
                 }
 
                 return Json(new { id = entity.CDueId, redirectUrl = Url.Action("Detail", new { id = entity.CDueId, singleRecord = true }) });

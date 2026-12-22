@@ -321,7 +321,9 @@ namespace LawPortal.Web.Areas.Trademark.Controllers
                 {
                     entity.DateCreated = now;
 
-                    // Row ID from the never-reuse counter (not an identity column)
+                    // Row ID and CPI Permanent ID: one above any number used so far (not an identity column).
+                    // The lookup and the insert share one transaction so two users can't get the same number.
+                    using var idScope = CPIPermanentIdExtensions.BeginIdScope();
                     var newCDueId = await _repository.Database.ReserveIdsAsync(IdCounters.TmkCDueId);
                     await _repository.Database.ExecuteSqlRawAsync(
                         @"INSERT INTO tblTmkCountryDue (CDueId, Country, CaseType, ActionType, ActionDue, BasedOn,
@@ -354,6 +356,7 @@ namespace LawPortal.Web.Areas.Trademark.Controllers
                         });
 
                     entity.CDueId = newCDueId;
+                    idScope.Complete();
                 }
 
                 return Json(new { id = entity.CDueId, redirectUrl = Url.Action("Detail", new { id = entity.CDueId, singleRecord = true }) });

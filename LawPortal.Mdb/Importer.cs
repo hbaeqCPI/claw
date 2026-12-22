@@ -441,20 +441,16 @@ internal static class Importer
             }
             else
             {
-                // Next CDueId from the never-reuse counter (tblIdCounter, dbupdates.sql);
-                // falls back to MAX + 1 where the counter table doesn't exist yet.
+                // Next CDueId: one above any CDueId used so far - live table, hist_ snapshots
+                // and upd tables - so the number of a deleted row is never handed out again.
                 var maxIdCmd = new SqlCommand(@"
-IF OBJECT_ID(N'dbo.tblIdCounter', N'U') IS NULL
-    SELECT ISNULL(MAX(CDueId),0)+1 FROM tblPatCountryDue WITH (UPDLOCK, HOLDLOCK);
-ELSE
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM dbo.tblIdCounter WITH (UPDLOCK, HOLDLOCK) WHERE Name = 'PatCDueId')
-        INSERT dbo.tblIdCounter (Name, LastId) VALUES ('PatCDueId', 0);
-    UPDATE c SET c.LastId = x.NewLast OUTPUT inserted.LastId
-      FROM dbo.tblIdCounter c WITH (UPDLOCK, HOLDLOCK)
-     CROSS APPLY (SELECT (SELECT MAX(v) FROM (VALUES (c.LastId), ((SELECT ISNULL(MAX(CDueId),0) FROM tblPatCountryDue))) t(v)) + 1 AS NewLast) x
-     WHERE c.Name = 'PatCDueId';
-END", destConn);
+DECLARE @max int, @m int;
+SELECT @max = ISNULL(MAX(CDueId), 0) FROM dbo.tblPatCountryDue WITH (UPDLOCK, HOLDLOCK);
+IF OBJECT_ID(N'dbo.hist_tblPatCountryDue', N'U') IS NOT NULL BEGIN SELECT @m = MAX(CDueId) FROM dbo.hist_tblPatCountryDue; IF @m > @max SET @max = @m; END;
+IF OBJECT_ID(N'dbo.updPatCountryDue', N'U') IS NOT NULL BEGIN SELECT @m = MAX(CDueId) FROM dbo.updPatCountryDue; IF @m > @max SET @max = @m; END;
+IF OBJECT_ID(N'dbo.upd5PatCountryDue', N'U') IS NOT NULL BEGIN SELECT @m = MAX(CDueId) FROM dbo.upd5PatCountryDue; IF @m > @max SET @max = @m; END;
+IF OBJECT_ID(N'dbo.upd8PatCountryDue', N'U') IS NOT NULL BEGIN SELECT @m = MAX(CDueId) FROM dbo.upd8PatCountryDue; IF @m > @max SET @max = @m; END;
+SELECT @max + 1;", destConn);
                 var nextId = (int)(await maxIdCmd.ExecuteScalarAsync())!;
 
                 var insCmd = new SqlCommand(@"INSERT INTO tblPatCountryDue

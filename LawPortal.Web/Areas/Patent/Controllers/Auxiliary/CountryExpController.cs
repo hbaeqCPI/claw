@@ -321,7 +321,9 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                     var effStart = new Microsoft.Data.SqlClient.SqlParameter("@p8", System.Data.SqlDbType.DateTime) { Value = entity.EffStartDate.HasValue ? entity.EffStartDate.Value : DBNull.Value };
                     var effEnd = new Microsoft.Data.SqlClient.SqlParameter("@p9", System.Data.SqlDbType.DateTime) { Value = entity.EffEndDate.HasValue ? entity.EffEndDate.Value : DBNull.Value };
 
-                    // Row ID from the never-reuse counter (not an identity column)
+                    // Row ID: one above any number used so far (not an identity column). The lookup
+                    // and the insert share one transaction so two users can't get the same number.
+                    using var idScope = CPIPermanentIdExtensions.BeginIdScope();
                     var newCExpId = await _repository.Database.ReserveIdsAsync(IdCounters.PatCExpId);
                     await _repository.Database.ExecuteSqlRawAsync(
                         @"INSERT INTO tblPatCountryExp (CExpId, Country, CaseType, Type, BasedOn,
@@ -342,6 +344,7 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                         });
 
                     entity.CExpId = newCExpId;
+                    idScope.Complete();
                 }
 
                 return Json(new { id = entity.CExpId, redirectUrl = Url.Action("Detail", new { id = entity.CExpId, singleRecord = true }) });
