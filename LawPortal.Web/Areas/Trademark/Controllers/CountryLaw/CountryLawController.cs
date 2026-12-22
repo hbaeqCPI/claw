@@ -463,12 +463,12 @@ namespace LawPortal.Web.Areas.Trademark.Controllers
             if (copyOptions.CopyLawActions)
             {
                 var sourceDues = await _countryLawService.GetCountryDues(srcCountry, srcCaseType);
-                var maxDueId = await _countryLawService.TmkCountryDues.MaxAsync(d => (int?)d.CDueId) ?? 0;
-                // one never-reused CPI Permanent ID per copied action
+                // one never-reused row ID and CPI Permanent ID per copied action
+                var nextDueId = sourceDues.Count > 0 ? await _repository.Database.ReserveIdsAsync(IdCounters.TmkCDueId, sourceDues.Count) : 0;
                 var nextPermId = sourceDues.Count > 0 ? await _repository.Database.ReserveCPIPermanentIdsAsync("Tmk", sourceDues.Count) : 0;
                 foreach (var due in sourceDues)
                 {
-                    due.CDueId = ++maxDueId;
+                    due.CDueId = nextDueId++;
                     due.Country = newCountryLaw.Country;
                     due.CaseType = newCountryLaw.CaseType;
                     due.Systems = newCountryLaw.Systems;
@@ -700,11 +700,14 @@ namespace LawPortal.Web.Areas.Trademark.Controllers
                 item.LastUpdate = now;
                 if (string.IsNullOrEmpty(item.Systems)) item.Systems = parentSystems;
             }
-            // Generate CDueId for new records (not an identity column)
-            var maxDueId = await _countryLawService.TmkCountryDues.MaxAsync(d => (int?)d.CDueId) ?? 0;
+            // New records get never-reused row IDs and CPI Permanent IDs (not identity columns)
+            var addedCount = added.Count();
+            var nextDueId = addedCount > 0 ? await _repository.Database.ReserveIdsAsync(IdCounters.TmkCDueId, addedCount) : 0;
+            var nextPermId = addedCount > 0 ? await _repository.Database.ReserveCPIPermanentIdsAsync("Tmk", addedCount) : 0;
             foreach (var item in added)
             {
-                item.CDueId = ++maxDueId;
+                item.CDueId = nextDueId++;
+                item.CPIPermanentID = nextPermId++;
                 item.UserID = userName;
                 item.DateCreated = now;
                 item.LastUpdate = now;

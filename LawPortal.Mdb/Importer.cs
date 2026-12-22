@@ -441,8 +441,20 @@ internal static class Importer
             }
             else
             {
-                // Get next CDueId
-                var maxIdCmd = new SqlCommand("SELECT ISNULL(MAX(CDueId),0)+1 FROM tblPatCountryDue", destConn);
+                // Next CDueId from the never-reuse counter (tblIdCounter, dbupdates.sql);
+                // falls back to MAX + 1 where the counter table doesn't exist yet.
+                var maxIdCmd = new SqlCommand(@"
+IF OBJECT_ID(N'dbo.tblIdCounter', N'U') IS NULL
+    SELECT ISNULL(MAX(CDueId),0)+1 FROM tblPatCountryDue WITH (UPDLOCK, HOLDLOCK);
+ELSE
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM dbo.tblIdCounter WITH (UPDLOCK, HOLDLOCK) WHERE Name = 'PatCDueId')
+        INSERT dbo.tblIdCounter (Name, LastId) VALUES ('PatCDueId', 0);
+    UPDATE c SET c.LastId = x.NewLast OUTPUT inserted.LastId
+      FROM dbo.tblIdCounter c WITH (UPDLOCK, HOLDLOCK)
+     CROSS APPLY (SELECT (SELECT MAX(v) FROM (VALUES (c.LastId), ((SELECT ISNULL(MAX(CDueId),0) FROM tblPatCountryDue))) t(v)) + 1 AS NewLast) x
+     WHERE c.Name = 'PatCDueId';
+END", destConn);
                 var nextId = (int)(await maxIdCmd.ExecuteScalarAsync())!;
 
                 var insCmd = new SqlCommand(@"INSERT INTO tblPatCountryDue

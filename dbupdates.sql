@@ -915,33 +915,48 @@ BEGIN
 END;
 GO
 
--- CPI Permanent ID counter. Clients match Country Law actions across releases by
--- CPIPermanentID, so a number must never be handed out twice ("MAX + 1" re-issues
--- the number of a deleted action). Holds the last number issued per side; the app
--- reserves from it (CPIPermanentIdExtensions) and always stays above the highest ID
--- already in tblPatCountryDue / tblTmkCountryDue.
-IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'tblCPIPermanentIDCounter')
+-- Never-reuse ID counters for Country Law rows: CDueId, CExpId and the CPI Permanent
+-- ID. Clients match Country Law actions across releases by these numbers, so one must
+-- never be handed out twice ("MAX + 1" re-issues the number of a deleted row). Holds
+-- the last number issued per counter; the app reserves from it (CPIPermanentIdExtensions)
+-- and always stays above the highest ID already in the table.
+IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'tblIdCounter')
 BEGIN
-    CREATE TABLE tblCPIPermanentIDCounter (
-        Side   CHAR(3) NOT NULL CONSTRAINT PK_tblCPIPermanentIDCounter PRIMARY KEY,  -- Pat | Tmk
-        LastId INT     NOT NULL
+    CREATE TABLE tblIdCounter (
+        Name   VARCHAR(40) NOT NULL CONSTRAINT PK_tblIdCounter PRIMARY KEY,
+        LastId INT         NOT NULL
     );
 END;
 GO
 
--- Seed / raise each side to the highest ID used so far (current + history rows).
-MERGE tblCPIPermanentIDCounter AS c
+-- Carry over the earlier per-side CPI Permanent ID counter, then drop it.
+IF EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'tblCPIPermanentIDCounter')
+BEGIN
+    EXEC(N'MERGE tblIdCounter AS c
+          USING (SELECT RTRIM(Side) + ''CPIPermanentID'' AS Name, LastId FROM tblCPIPermanentIDCounter) AS s ON c.Name = s.Name
+          WHEN MATCHED AND c.LastId < s.LastId THEN UPDATE SET LastId = s.LastId
+          WHEN NOT MATCHED THEN INSERT (Name, LastId) VALUES (s.Name, s.LastId);');
+    DROP TABLE tblCPIPermanentIDCounter;
+END;
+GO
+
+-- Seed / raise each counter to the highest ID used so far (current + history rows).
+MERGE tblIdCounter AS c
 USING (
-    SELECT 'Pat' AS Side, (SELECT MAX(v) FROM (VALUES
-              ((SELECT ISNULL(MAX(CPIPermanentID), 0) FROM tblPatCountryDue)),
-              ((SELECT ISNULL(MAX(CPIPermanentID), 0) FROM hist_tblPatCountryDue))) t(v)) AS MaxId
+    SELECT 'PatCPIPermanentID' AS Name, (SELECT MAX(v) FROM (VALUES ((SELECT ISNULL(MAX(CPIPermanentID), 0) FROM tblPatCountryDue)), ((SELECT ISNULL(MAX(CPIPermanentID), 0) FROM hist_tblPatCountryDue))) t(v)) AS MaxId
     UNION ALL
-    SELECT 'Tmk', (SELECT MAX(v) FROM (VALUES
-              ((SELECT ISNULL(MAX(CPIPermanentID), 0) FROM tblTmkCountryDue)),
-              ((SELECT ISNULL(MAX(CPIPermanentID), 0) FROM hist_tblTmkCountryDue))) t(v))
-) AS s ON c.Side = s.Side
+    SELECT 'TmkCPIPermanentID', (SELECT MAX(v) FROM (VALUES ((SELECT ISNULL(MAX(CPIPermanentID), 0) FROM tblTmkCountryDue)), ((SELECT ISNULL(MAX(CPIPermanentID), 0) FROM hist_tblTmkCountryDue))) t(v))
+    UNION ALL
+    SELECT 'PatCDueId', (SELECT MAX(v) FROM (VALUES ((SELECT ISNULL(MAX(CDueId), 0) FROM tblPatCountryDue)), ((SELECT ISNULL(MAX(CDueId), 0) FROM hist_tblPatCountryDue))) t(v))
+    UNION ALL
+    SELECT 'TmkCDueId', (SELECT MAX(v) FROM (VALUES ((SELECT ISNULL(MAX(CDueId), 0) FROM tblTmkCountryDue)), ((SELECT ISNULL(MAX(CDueId), 0) FROM hist_tblTmkCountryDue))) t(v))
+    UNION ALL
+    SELECT 'PatCExpId', (SELECT MAX(v) FROM (VALUES ((SELECT ISNULL(MAX(CExpId), 0) FROM tblPatCountryExp)), ((SELECT ISNULL(MAX(CExpId), 0) FROM hist_tblPatCountryExp))) t(v))
+    UNION ALL
+    SELECT 'PatCExpDeleteId', (SELECT MAX(v) FROM (VALUES ((SELECT ISNULL(MAX(CExpId), 0) FROM tblPatCountryExpDelete)), ((SELECT ISNULL(MAX(CExpId), 0) FROM hist_tblPatCountryExpDelete))) t(v))
+) AS s ON c.Name = s.Name
 WHEN MATCHED AND c.LastId < s.MaxId THEN UPDATE SET LastId = s.MaxId
-WHEN NOT MATCHED THEN INSERT (Side, LastId) VALUES (s.Side, s.MaxId);
+WHEN NOT MATCHED THEN INSERT (Name, LastId) VALUES (s.Name, s.MaxId);
 GO
 
 -- The patent R8/R10 system tag rename ("PatR8-R10v2.1" -> "PatR8-10") is NOT here.

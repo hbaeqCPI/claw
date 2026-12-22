@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Data;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
@@ -8,52 +9,85 @@ using Microsoft.EntityFrameworkCore.Storage;
 namespace LawPortal.Core.Helpers
 {
     /// <summary>
-    /// Hands out CPI Permanent IDs for new Country Law actions (tblPatCountryDue /
-    /// tblTmkCountryDue). Clients match law actions across releases by this ID, so a
-    /// number must never be handed out twice: "MAX + 1" would re-issue the number of
-    /// an action that was deleted after being published.
+    /// Names of the never-reuse ID counters in tblIdCounter (see dbupdates.sql).
+    /// </summary>
+    public static class IdCounters
+    {
+        public const string PatCPIPermanentID = "PatCPIPermanentID";
+        public const string TmkCPIPermanentID = "TmkCPIPermanentID";
+        public const string PatCDueId = "PatCDueId";
+        public const string TmkCDueId = "TmkCDueId";
+        public const string PatCExpId = "PatCExpId";
+        public const string PatCExpDeleteId = "PatCExpDeleteId";
+
+        // Counter -> the table and column it numbers. Only these names reach the SQL.
+        internal static readonly Dictionary<string, (string Table, string Column)> Targets = new()
+        {
+            [PatCPIPermanentID] = ("tblPatCountryDue", "CPIPermanentID"),
+            [TmkCPIPermanentID] = ("tblTmkCountryDue", "CPIPermanentID"),
+            [PatCDueId] = ("tblPatCountryDue", "CDueId"),
+            [TmkCDueId] = ("tblTmkCountryDue", "CDueId"),
+            [PatCExpId] = ("tblPatCountryExp", "CExpId"),
+            [PatCExpDeleteId] = ("tblPatCountryExpDelete", "CExpId"),
+        };
+    }
+
+    /// <summary>
+    /// Hands out IDs for new Country Law rows: the row IDs (CDueId, CExpId) and the
+    /// CPI Permanent ID of actions. Clients match law actions across releases by
+    /// these numbers, so a number must never be handed out twice: "MAX + 1" would
+    /// re-issue the number of a row that was deleted after being published.
     ///
-    /// The last number issued per side is kept in tblCPIPermanentIDCounter (see
-    /// dbupdates.sql). Each reservation also stays above every ID already in the
-    /// table, so rows added another way (imports, scripts) can never be collided with.
-    /// Runs on the context's connection, so it joins an ambient TransactionScope or
-    /// the current EF transaction.
+    /// The last number issued per counter is kept in tblIdCounter (see dbupdates.sql).
+    /// Each reservation also stays above every ID already in the table, so rows added
+    /// another way (imports, scripts) can never be collided with. Runs on the
+    /// context's connection, so it joins an ambient TransactionScope or the current
+    /// EF transaction.
     /// </summary>
     public static class CPIPermanentIdExtensions
     {
         /// <summary>
-        /// Reserves <paramref name="count"/> consecutive IDs for <paramref name="side"/>
-        /// ("Pat" or "Tmk") and returns the first one.
+        /// Reserves <paramref name="count"/> consecutive CPI Permanent IDs for
+        /// <paramref name="side"/> ("Pat" or "Tmk") and returns the first one.
         /// </summary>
-        public static async Task<int> ReserveCPIPermanentIdsAsync(this DatabaseFacade database, string side, int count = 1)
+        public static Task<int> ReserveCPIPermanentIdsAsync(this DatabaseFacade database, string side, int count = 1) =>
+            database.ReserveIdsAsync(side switch
+            {
+                "Pat" => IdCounters.PatCPIPermanentID,
+                "Tmk" => IdCounters.TmkCPIPermanentID,
+                _ => throw new ArgumentException("Side must be \"Pat\" or \"Tmk\".", nameof(side))
+            }, count);
+
+        /// <summary>
+        /// Reserves <paramref name="count"/> consecutive IDs from the counter
+        /// <paramref name="counter"/> (one of <see cref="IdCounters"/>) and returns the first one.
+        /// </summary>
+        public static async Task<int> ReserveIdsAsync(this DatabaseFacade database, string counter, int count = 1)
         {
             if (count < 1) throw new ArgumentOutOfRangeException(nameof(count));
-            var table = side switch
-            {
-                "Pat" => "tblPatCountryDue",
-                "Tmk" => "tblTmkCountryDue",
-                _ => throw new ArgumentException("Side must be \"Pat\" or \"Tmk\".", nameof(side))
-            };
+            if (!IdCounters.Targets.TryGetValue(counter, out var target))
+                throw new ArgumentException($"Unknown ID counter \"{counter}\".", nameof(counter));
+            var (table, column) = target;
 
-            // Table name comes from the whitelist above, never from input.
+            // Table and column come from the whitelist above, never from input.
             var sql = $@"
-IF OBJECT_ID(N'dbo.tblCPIPermanentIDCounter', N'U') IS NULL
+IF OBJECT_ID(N'dbo.tblIdCounter', N'U') IS NULL
 BEGIN
     -- dbupdates.sql not applied yet: fall back to the old behaviour.
-    SELECT ISNULL(MAX(CPIPermanentID), 0) + @count FROM dbo.{table} WITH (UPDLOCK, HOLDLOCK);
+    SELECT ISNULL(MAX({column}), 0) + @count FROM dbo.{table} WITH (UPDLOCK, HOLDLOCK);
 END
 ELSE
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM dbo.tblCPIPermanentIDCounter WITH (UPDLOCK, HOLDLOCK) WHERE Side = @side)
-        INSERT dbo.tblCPIPermanentIDCounter (Side, LastId) VALUES (@side, 0);
+    IF NOT EXISTS (SELECT 1 FROM dbo.tblIdCounter WITH (UPDLOCK, HOLDLOCK) WHERE Name = @name)
+        INSERT dbo.tblIdCounter (Name, LastId) VALUES (@name, 0);
 
     UPDATE c
        SET c.LastId = x.NewLast
     OUTPUT inserted.LastId
-      FROM dbo.tblCPIPermanentIDCounter c WITH (UPDLOCK, HOLDLOCK)
+      FROM dbo.tblIdCounter c WITH (UPDLOCK, HOLDLOCK)
      CROSS APPLY (SELECT (SELECT MAX(v) FROM (VALUES (c.LastId),
-                         ((SELECT ISNULL(MAX(CPIPermanentID), 0) FROM dbo.{table}))) t(v)) + @count AS NewLast) x
-     WHERE c.Side = @side;
+                         ((SELECT ISNULL(MAX({column}), 0) FROM dbo.{table}))) t(v)) + @count AS NewLast) x
+     WHERE c.Name = @name;
 END";
 
             var conn = database.GetDbConnection();
@@ -69,9 +103,9 @@ END";
                 cmd.CommandText = sql;
                 cmd.Transaction = database.CurrentTransaction?.GetDbTransaction();
 
-                var pSide = cmd.CreateParameter();
-                pSide.ParameterName = "@side"; pSide.DbType = DbType.String; pSide.Value = side;
-                cmd.Parameters.Add(pSide);
+                var pName = cmd.CreateParameter();
+                pName.ParameterName = "@name"; pName.DbType = DbType.String; pName.Value = counter;
+                cmd.Parameters.Add(pName);
                 var pCount = cmd.CreateParameter();
                 pCount.ParameterName = "@count"; pCount.DbType = DbType.Int32; pCount.Value = count;
                 cmd.Parameters.Add(pCount);

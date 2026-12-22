@@ -172,8 +172,8 @@ namespace LawPortal.Core.Services
                 }
                 else
                 {
-                    // Generate CDueId - not an identity column
-                    countryDue.CDueId = (await _repository.TmkCountryDues.MaxAsync(d => (int?)d.CDueId) ?? 0) + 1;
+                    // Generate CDueId - not an identity column; never re-issues a deleted row's ID
+                    countryDue.CDueId = await _repository.Database.ReserveIdsAsync(IdCounters.TmkCDueId);
                     // Every new law action gets the next CPI Permanent ID not used yet
                     countryDue.CPIPermanentID = await _repository.Database.ReserveCPIPermanentIdsAsync("Tmk");
                     _repository.TmkCountryDues.Add(countryDue);

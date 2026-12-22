@@ -1,3 +1,4 @@
+using LawPortal.Core.Helpers;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -320,10 +321,12 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                     var effStart = new Microsoft.Data.SqlClient.SqlParameter("@p8", System.Data.SqlDbType.DateTime) { Value = entity.EffStartDate.HasValue ? entity.EffStartDate.Value : DBNull.Value };
                     var effEnd = new Microsoft.Data.SqlClient.SqlParameter("@p9", System.Data.SqlDbType.DateTime) { Value = entity.EffEndDate.HasValue ? entity.EffEndDate.Value : DBNull.Value };
 
+                    // Row ID from the never-reuse counter (not an identity column)
+                    var newCExpId = await _repository.Database.ReserveIdsAsync(IdCounters.PatCExpId);
                     await _repository.Database.ExecuteSqlRawAsync(
                         @"INSERT INTO tblPatCountryExp (CExpId, Country, CaseType, Type, BasedOn,
                           Yr, Mo, Dy, EffBasedOn, EffStartDate, EffEndDate, Systems)
-                          VALUES ((SELECT ISNULL(MAX(CExpId),0)+1 FROM tblPatCountryExp), @p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10)",
+                          VALUES (@pId, @p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10)",
                         new object[] {
                             new Microsoft.Data.SqlClient.SqlParameter("@p0", entity.Country ?? ""),
                             new Microsoft.Data.SqlClient.SqlParameter("@p1", entity.CaseType ?? ""),
@@ -334,17 +337,11 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                             new Microsoft.Data.SqlClient.SqlParameter("@p6", entity.Dy),
                             new Microsoft.Data.SqlClient.SqlParameter("@p7", entity.EffBasedOn ?? ""),
                             effStart, effEnd,
-                            new Microsoft.Data.SqlClient.SqlParameter("@p10", entity.Systems)
+                            new Microsoft.Data.SqlClient.SqlParameter("@p10", entity.Systems),
+                            new Microsoft.Data.SqlClient.SqlParameter("@pId", newCExpId)
                         });
 
-                    // Retrieve the newly inserted CExpId
-                    var inserted = await _auxService.QueryableList.AsNoTracking()
-                        .Where(c => c.Country == entity.Country && c.CaseType == entity.CaseType
-                            && c.Type == entity.Type && c.Systems == entity.Systems)
-                        .OrderByDescending(c => c.CExpId)
-                        .FirstOrDefaultAsync();
-                    if (inserted != null)
-                        entity.CExpId = inserted.CExpId;
+                    entity.CExpId = newCExpId;
                 }
 
                 return Json(new { id = entity.CExpId, redirectUrl = Url.Action("Detail", new { id = entity.CExpId, singleRecord = true }) });

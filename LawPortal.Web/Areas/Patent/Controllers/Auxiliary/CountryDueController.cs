@@ -365,13 +365,15 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                     if (duplicates.Any())
                         return new JsonBadRequest($"The following systems are already assigned to another Country Due record: {string.Join(", ", duplicates)}");
 
+                    // Row ID from the never-reuse counter (not an identity column)
+                    var newCDueId = await _repository.Database.ReserveIdsAsync(IdCounters.PatCDueId);
                     await _repository.Database.ExecuteSqlRawAsync(
                         @"INSERT INTO tblPatCountryDue (CDueId, Country, CaseType, ActionType, ActionDue, BasedOn,
                           Yr, Mo, Dy, Indicator, Recurring,
                           EffBasedOn, EffStartDate, EffEndDate,
                           CPIAction, Calculate, MultipleBasedOn, CPIPermanentID,
                           Systems, UserID, DateCreated, LastUpdate)
-                          VALUES ((SELECT ISNULL(MAX(CDueId),0)+1 FROM tblPatCountryDue), @p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13, @p14, @p21, @pPermId, @p15, @p18, @p19, @p20)",
+                          VALUES (@pId, @p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13, @p14, @p21, @pPermId, @p15, @p18, @p19, @p20)",
                         new object[] {
                             new Microsoft.Data.SqlClient.SqlParameter("@p0", entity.Country ?? ""),
                             new Microsoft.Data.SqlClient.SqlParameter("@p1", entity.CaseType ?? ""),
@@ -393,17 +395,11 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                             new Microsoft.Data.SqlClient.SqlParameter("@p19", entity.DateCreated),
                             new Microsoft.Data.SqlClient.SqlParameter("@p20", entity.LastUpdate),
                             new Microsoft.Data.SqlClient.SqlParameter("@p21", entity.MultipleBasedOn),
-                            new Microsoft.Data.SqlClient.SqlParameter("@pPermId", await _repository.Database.ReserveCPIPermanentIdsAsync("Pat"))
+                            new Microsoft.Data.SqlClient.SqlParameter("@pPermId", await _repository.Database.ReserveCPIPermanentIdsAsync("Pat")),
+                            new Microsoft.Data.SqlClient.SqlParameter("@pId", newCDueId)
                         });
 
-                    // Retrieve the newly inserted CDueId
-                    var inserted = await _auxService.QueryableList.AsNoTracking()
-                        .Where(c => c.Country == entity.Country && c.CaseType == entity.CaseType
-                            && c.ActionType == entity.ActionType && c.Systems == entity.Systems)
-                        .OrderByDescending(c => c.CDueId)
-                        .FirstOrDefaultAsync();
-                    if (inserted != null)
-                        entity.CDueId = inserted.CDueId;
+                    entity.CDueId = newCDueId;
                 }
 
                 return Json(new { id = entity.CDueId, redirectUrl = Url.Action("Detail", new { id = entity.CDueId, singleRecord = true }) });

@@ -472,12 +472,12 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             if (copyOptions.CopyLawActions)
             {
                 var sourceDues = await _countryLawService.GetCountryDues(srcCountry, srcCaseType);
-                var maxDueId = await _countryLawService.PatCountryDues.MaxAsync(d => (int?)d.CDueId) ?? 0;
-                // one never-reused CPI Permanent ID per copied action
+                // one never-reused row ID and CPI Permanent ID per copied action
+                var nextDueId = sourceDues.Count > 0 ? await _repository.Database.ReserveIdsAsync(IdCounters.PatCDueId, sourceDues.Count) : 0;
                 var nextPermId = sourceDues.Count > 0 ? await _repository.Database.ReserveCPIPermanentIdsAsync("Pat", sourceDues.Count) : 0;
                 foreach (var due in sourceDues)
                 {
-                    due.CDueId = ++maxDueId;
+                    due.CDueId = nextDueId++;
                     due.Country = newCountryLaw.Country;
                     due.CaseType = newCountryLaw.CaseType;
                     due.Systems = newCountryLaw.Systems;
@@ -493,10 +493,10 @@ namespace LawPortal.Web.Areas.Patent.Controllers
             if (copyOptions.CopyExpirationTerms)
             {
                 var sourceExps = await _countryLawService.GetCountryExps(srcCountry, srcCaseType);
-                var maxExpId = await _repository.PatCountryExpirations.MaxAsync(e => (int?)e.CExpId) ?? 0;
+                var nextExpId = sourceExps.Count > 0 ? await _repository.Database.ReserveIdsAsync(IdCounters.PatCExpId, sourceExps.Count) : 0;
                 foreach (var exp in sourceExps)
                 {
-                    exp.CExpId = ++maxExpId;
+                    exp.CExpId = nextExpId++;
                     exp.Country = newCountryLaw.Country;
                     exp.CaseType = newCountryLaw.CaseType;
                     exp.Systems = newCountryLaw.Systems;
@@ -742,11 +742,14 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                 item.LastUpdate = now;
                 if (string.IsNullOrEmpty(item.Systems)) item.Systems = parentSystems;
             }
-            // Generate CDueId for new records (not an identity column)
-            var maxDueId = await _countryLawService.PatCountryDues.MaxAsync(d => (int?)d.CDueId) ?? 0;
+            // New records get never-reused row IDs and CPI Permanent IDs (not identity columns)
+            var addedCount = added.Count();
+            var nextDueId = addedCount > 0 ? await _repository.Database.ReserveIdsAsync(IdCounters.PatCDueId, addedCount) : 0;
+            var nextPermId = addedCount > 0 ? await _repository.Database.ReserveCPIPermanentIdsAsync("Pat", addedCount) : 0;
             foreach (var item in added)
             {
-                item.CDueId = ++maxDueId;
+                item.CDueId = nextDueId++;
+                item.CPIPermanentID = nextPermId++;
                 item.UserID = userName;
                 item.DateCreated = now;
                 item.LastUpdate = now;
@@ -828,12 +831,13 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                 .Where(c => c.Country == country && c.CaseType == caseType)
                 .Select(c => c.Systems).FirstOrDefaultAsync()) ?? "";
 
-            // Generate CExpId for new records (not an identity column)
-            var maxExpId = await _repository.PatCountryExpirations.MaxAsync(e => (int?)e.CExpId) ?? 0;
+            // New records get never-reused CExpIds (not an identity column)
+            var addedExpCount = added.Count();
+            var nextExpId = addedExpCount > 0 ? await _repository.Database.ReserveIdsAsync(IdCounters.PatCExpId, addedExpCount) : 0;
             var userName = User.GetUserName();
             foreach (var item in added)
             {
-                item.CExpId = ++maxExpId;
+                item.CExpId = nextExpId++;
                 if (string.IsNullOrEmpty(item.Systems)) item.Systems = parentSystems;
             }
             foreach (var item in updated)
