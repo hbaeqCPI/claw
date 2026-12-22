@@ -1,3 +1,4 @@
+using LawPortal.Core.Helpers;
 using LawPortal.Core.Interfaces;
 using System.Threading.Tasks;
 using System.Collections.Generic;
@@ -195,7 +196,7 @@ namespace LawPortal.Core.Services
                     // Generate CDueId - not an identity column
                     countryDue.CDueId = (await _repository.PatCountryDues.MaxAsync(d => (int?)d.CDueId) ?? 0) + 1;
                     // Every new law action gets the next CPI Permanent ID not used yet
-                    countryDue.CPIPermanentID = (await _repository.PatCountryDues.MaxAsync(d => d.CPIPermanentID) ?? 0) + 1;
+                    countryDue.CPIPermanentID = await _repository.Database.ReserveCPIPermanentIdsAsync("Pat");
                     _repository.PatCountryDues.Add(countryDue);
                     countryDue.OldFollowupAction = ""; //maybe from copy
                 }

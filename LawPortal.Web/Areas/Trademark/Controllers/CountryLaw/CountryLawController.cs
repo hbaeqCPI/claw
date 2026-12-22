@@ -464,7 +464,8 @@ namespace LawPortal.Web.Areas.Trademark.Controllers
             {
                 var sourceDues = await _countryLawService.GetCountryDues(srcCountry, srcCaseType);
                 var maxDueId = await _countryLawService.TmkCountryDues.MaxAsync(d => (int?)d.CDueId) ?? 0;
-                var maxPermId = await _countryLawService.TmkCountryDues.MaxAsync(d => d.CPIPermanentID) ?? 0;
+                // one never-reused CPI Permanent ID per copied action
+                var nextPermId = sourceDues.Count > 0 ? await _repository.Database.ReserveCPIPermanentIdsAsync("Tmk", sourceDues.Count) : 0;
                 foreach (var due in sourceDues)
                 {
                     due.CDueId = ++maxDueId;
@@ -472,7 +473,7 @@ namespace LawPortal.Web.Areas.Trademark.Controllers
                     due.CaseType = newCountryLaw.CaseType;
                     due.Systems = newCountryLaw.Systems;
                     due.CPIAction = true;
-                    due.CPIPermanentID = ++maxPermId;
+                    due.CPIPermanentID = nextPermId++;
                     due.UserID = userName;
                     due.DateCreated = now;
                     due.LastUpdate = now;

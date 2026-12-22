@@ -371,7 +371,7 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                           EffBasedOn, EffStartDate, EffEndDate,
                           CPIAction, Calculate, MultipleBasedOn, CPIPermanentID,
                           Systems, UserID, DateCreated, LastUpdate)
-                          VALUES ((SELECT ISNULL(MAX(CDueId),0)+1 FROM tblPatCountryDue), @p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13, @p14, @p21, (SELECT ISNULL(MAX(CPIPermanentID),0)+1 FROM tblPatCountryDue), @p15, @p18, @p19, @p20)",
+                          VALUES ((SELECT ISNULL(MAX(CDueId),0)+1 FROM tblPatCountryDue), @p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13, @p14, @p21, @pPermId, @p15, @p18, @p19, @p20)",
                         new object[] {
                             new Microsoft.Data.SqlClient.SqlParameter("@p0", entity.Country ?? ""),
                             new Microsoft.Data.SqlClient.SqlParameter("@p1", entity.CaseType ?? ""),
@@ -392,7 +392,8 @@ namespace LawPortal.Web.Areas.Patent.Controllers
                             new Microsoft.Data.SqlClient.SqlParameter("@p18", entity.UserID ?? ""),
                             new Microsoft.Data.SqlClient.SqlParameter("@p19", entity.DateCreated),
                             new Microsoft.Data.SqlClient.SqlParameter("@p20", entity.LastUpdate),
-                            new Microsoft.Data.SqlClient.SqlParameter("@p21", entity.MultipleBasedOn)
+                            new Microsoft.Data.SqlClient.SqlParameter("@p21", entity.MultipleBasedOn),
+                            new Microsoft.Data.SqlClient.SqlParameter("@pPermId", await _repository.Database.ReserveCPIPermanentIdsAsync("Pat"))
                         });
 
                     // Retrieve the newly inserted CDueId

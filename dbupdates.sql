@@ -915,6 +915,35 @@ BEGIN
 END;
 GO
 
+-- CPI Permanent ID counter. Clients match Country Law actions across releases by
+-- CPIPermanentID, so a number must never be handed out twice ("MAX + 1" re-issues
+-- the number of a deleted action). Holds the last number issued per side; the app
+-- reserves from it (CPIPermanentIdExtensions) and always stays above the highest ID
+-- already in tblPatCountryDue / tblTmkCountryDue.
+IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'tblCPIPermanentIDCounter')
+BEGIN
+    CREATE TABLE tblCPIPermanentIDCounter (
+        Side   CHAR(3) NOT NULL CONSTRAINT PK_tblCPIPermanentIDCounter PRIMARY KEY,  -- Pat | Tmk
+        LastId INT     NOT NULL
+    );
+END;
+GO
+
+-- Seed / raise each side to the highest ID used so far (current + history rows).
+MERGE tblCPIPermanentIDCounter AS c
+USING (
+    SELECT 'Pat' AS Side, (SELECT MAX(v) FROM (VALUES
+              ((SELECT ISNULL(MAX(CPIPermanentID), 0) FROM tblPatCountryDue)),
+              ((SELECT ISNULL(MAX(CPIPermanentID), 0) FROM hist_tblPatCountryDue))) t(v)) AS MaxId
+    UNION ALL
+    SELECT 'Tmk', (SELECT MAX(v) FROM (VALUES
+              ((SELECT ISNULL(MAX(CPIPermanentID), 0) FROM tblTmkCountryDue)),
+              ((SELECT ISNULL(MAX(CPIPermanentID), 0) FROM hist_tblTmkCountryDue))) t(v))
+) AS s ON c.Side = s.Side
+WHEN MATCHED AND c.LastId < s.MaxId THEN UPDATE SET LastId = s.MaxId
+WHEN NOT MATCHED THEN INSERT (Side, LastId) VALUES (s.Side, s.MaxId);
+GO
+
 -- The patent R8/R10 system tag rename ("PatR8-R10v2.1" -> "PatR8-10") is NOT here.
 -- It is a data change rather than a schema change, it needs a report-then-apply pass,
 -- and it needs a decision about the hist_ snapshots, so it lives in its own script:

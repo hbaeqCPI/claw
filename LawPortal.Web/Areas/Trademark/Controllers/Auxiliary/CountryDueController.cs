@@ -326,7 +326,7 @@ namespace LawPortal.Web.Areas.Trademark.Controllers
                           Yr, Mo, Dy, Indicator, Recurring, EffBasedOn, EffStartDate, EffEndDate,
                           CPIAction, Calculate, CPIPermanentID,
                           Systems, UserID, DateCreated, LastUpdate)
-                          VALUES ((SELECT ISNULL(MAX(CDueId),0)+1 FROM tblTmkCountryDue), @p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13, @p14, (SELECT ISNULL(MAX(CPIPermanentID),0)+1 FROM tblTmkCountryDue), @p15, @p18, @p19, @p20)",
+                          VALUES ((SELECT ISNULL(MAX(CDueId),0)+1 FROM tblTmkCountryDue), @p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13, @p14, @pPermId, @p15, @p18, @p19, @p20)",
                         new object[] {
                             new Microsoft.Data.SqlClient.SqlParameter("@p0", entity.Country ?? ""),
                             new Microsoft.Data.SqlClient.SqlParameter("@p1", entity.CaseType ?? ""),
@@ -346,7 +346,8 @@ namespace LawPortal.Web.Areas.Trademark.Controllers
                             new Microsoft.Data.SqlClient.SqlParameter("@p15", entity.Systems),
                             new Microsoft.Data.SqlClient.SqlParameter("@p18", entity.UserID ?? ""),
                             new Microsoft.Data.SqlClient.SqlParameter("@p19", entity.DateCreated),
-                            new Microsoft.Data.SqlClient.SqlParameter("@p20", entity.LastUpdate)
+                            new Microsoft.Data.SqlClient.SqlParameter("@p20", entity.LastUpdate),
+                            new Microsoft.Data.SqlClient.SqlParameter("@pPermId", await _repository.Database.ReserveCPIPermanentIdsAsync("Tmk"))
                         });
 
                     // Retrieve the new CDueId
