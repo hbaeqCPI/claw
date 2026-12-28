@@ -560,10 +560,14 @@
                 $.post(url).done(function(result) {
                     cpiLoadingSpinner.hide();
                     pageHelper.showSuccess(result.success || 'MDB files generated successfully.');
-                    // Reload the detail page to show the new MDB in Documents
-                    setTimeout(function() {
+                    // Refresh the detail in place to show the new MDB in Documents. A full
+                    // window reload would drop the search result ids the record navigator
+                    // (the "n of m" counter) works from.
+                    if (typeof releasePage !== 'undefined') {
+                        releasePage.showDetails(@Model.ReleaseId);
+                    } else {
                         window.location.reload();
-                    }, 1000);
+                    }
                 }).fail(function(e) {
                     cpiLoadingSpinner.hide();
                     pageHelper.showErrors(e);
