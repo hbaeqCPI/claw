@@ -171,16 +171,11 @@ public class MdbGenerator
     private static string[] GetTrademarkTables(string systemType) =>
         systemType.Equals("R4", StringComparison.OrdinalIgnoreCase) ? TrademarkTables2000 : TrademarkTablesFull;
 
-    // Per-table column whitelist: only export these columns for the specified tables
+    // Per-table column whitelist: only export these columns for the specified tables.
+    // tblTmkCaseType ships its audit columns in every Trademark MDB (matches the Q3
+    // TmkLaw9 / R5_TmkLaw9 / R9_TmkLaw10 layouts). SQL has no CreatedBy on
+    // tblTmkCaseType; DateCreated is its creation stamp. Names not present in SQL are skipped.
     private static readonly Dictionary<string, HashSet<string>> TableColumnWhitelist = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["tblTmkCaseType"] = new(StringComparer.OrdinalIgnoreCase) { "CaseType", "Description", "LockTmkRecord" }
-    };
-
-    // R4 overrides of the whitelist: the R4 Trademark MDB also ships the audit columns
-    // (matches the R4 TmkLaw9.mdb layout). SQL has no CreatedBy on tblTmkCaseType;
-    // DateCreated is its creation stamp. Names not present in SQL are simply skipped.
-    private static readonly Dictionary<string, HashSet<string>> R4TableColumnWhitelist = new(StringComparer.OrdinalIgnoreCase)
     {
         ["tblTmkCaseType"] = new(StringComparer.OrdinalIgnoreCase)
             { "CaseType", "Description", "LockTmkRecord", "UserID", "CreatedBy", "DateCreated", "LastUpdate" }
@@ -318,8 +313,7 @@ public class MdbGenerator
                     !c.Name.Equals("InternalRemarks", StringComparison.OrdinalIgnoreCase)).ToList();
 
                 // Apply per-table column whitelist if defined
-                if ((IsR4(systemType) && R4TableColumnWhitelist.TryGetValue(tableName, out var whitelist))
-                    || TableColumnWhitelist.TryGetValue(tableName, out whitelist))
+                if (TableColumnWhitelist.TryGetValue(tableName, out var whitelist))
                     exportColumns = exportColumns.Where(c => whitelist.Contains(c.Name)).ToList();
 
                 // Drop columns the R4 layout doesn't have
