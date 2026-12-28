@@ -174,7 +174,7 @@ public class MdbGenerator
     // Per-table column whitelist: only export these columns for the specified tables
     private static readonly Dictionary<string, HashSet<string>> TableColumnWhitelist = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["tblTmkCaseType"] = new(StringComparer.OrdinalIgnoreCase) { "CaseType", "Description" }
+        ["tblTmkCaseType"] = new(StringComparer.OrdinalIgnoreCase) { "CaseType", "Description", "LockTmkRecord" }
     };
 
     // R4 overrides of the whitelist: the R4 Trademark MDB also ships the audit columns
@@ -183,7 +183,14 @@ public class MdbGenerator
     private static readonly Dictionary<string, HashSet<string>> R4TableColumnWhitelist = new(StringComparer.OrdinalIgnoreCase)
     {
         ["tblTmkCaseType"] = new(StringComparer.OrdinalIgnoreCase)
-            { "CaseType", "Description", "UserID", "CreatedBy", "DateCreated", "LastUpdate" }
+            { "CaseType", "Description", "LockTmkRecord", "UserID", "CreatedBy", "DateCreated", "LastUpdate" }
+    };
+
+    // Columns the R4 MDBs don't have (matches the R4 patlaw9.mdb layout)
+    private static readonly Dictionary<string, HashSet<string>> R4ExcludedColumns = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["tblPatCountryExp"] = new(StringComparer.OrdinalIgnoreCase) { "Dy" },
+        ["tblPatCountryExpDelete"] = new(StringComparer.OrdinalIgnoreCase) { "Dy" }
     };
 
     // Columns that only exist for PatR10v2.2 — excluded from all other systems
@@ -314,6 +321,10 @@ public class MdbGenerator
                 if ((IsR4(systemType) && R4TableColumnWhitelist.TryGetValue(tableName, out var whitelist))
                     || TableColumnWhitelist.TryGetValue(tableName, out whitelist))
                     exportColumns = exportColumns.Where(c => whitelist.Contains(c.Name)).ToList();
+
+                // Drop columns the R4 layout doesn't have
+                if (IsR4(systemType) && R4ExcludedColumns.TryGetValue(tableName, out var r4Excluded))
+                    exportColumns = exportColumns.Where(c => !r4Excluded.Contains(c.Name)).ToList();
 
                 // Exclude PatR10v2.2-only columns for all other systems
                 if (!IsPatR10System(systemType) && PatR10OnlyColumns.TryGetValue(tableName, out var r10Only))
