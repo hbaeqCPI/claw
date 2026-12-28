@@ -1264,11 +1264,10 @@ namespace LawPortal.Web.Areas.Releases.Controllers
 
         /// <summary>
         /// Builds two SQL scripts from the current upd* staging tables:
-        ///   OnPrem  — USE [WebUpdates], DELETE each upd table, INSERT all rows.
-        ///   OffPrem — same, but also includes a SET IDENTITY_INSERT tblLawUpdates
-        ///             ON/OFF block (with all tblLawUpdates rows for this year/quarter)
-        ///             between the deletes and the data inserts — matching the Azure
-        ///             reference script format (COUNTRTYLAWUPDATES-*.sql).
+        ///   OnPrem  — USE [WebUpdates], DELETE each upd / upd5 table, then this year/quarter's
+        ///             tblLawUpdates rows, then INSERT all upd rows.
+        ///   OffPrem — the same for the upd8 / upd9 tables.
+        /// The tblLawUpdates rows are what tells clients which Year/Quarter they are getting.
         /// Both files are saved to this deploy's Documents tree and the tree is
         /// refreshed on the client.
         /// </summary>
@@ -1288,6 +1287,7 @@ namespace LawPortal.Web.Areas.Releases.Controllers
 
                 string onPremContent;
                 string offPremContent;
+                var lawUpdateRows = 0;
 
                 using (var conn = new SqlConnection(connStr))
                 {
@@ -1361,15 +1361,18 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                     var sbOffPremData    = new System.Text.StringBuilder();
                     await BuildSections(offPremTables, sbOffPremDeletes, sbOffPremData);
 
-                    // tblLawUpdates IDENTITY_INSERT block — off-prem only.
+                    // tblLawUpdates rows for this year/quarter — in both scripts. Clients take
+                    // the release Year/Quarter from the newest row (highest LawUpdateId) for their
+                    // SysVersionId, so the rows must get the target database's next identity
+                    // values: LawPortal's own LawUpdateIds are lower than the ones WebUpdates
+                    // already holds (and clash with old rows there). Each row is updated if that
+                    // SysVersionId already has one for this year/quarter, else inserted - so the
+                    // script can be run again.
                     var sbLawUpdates = new System.Text.StringBuilder();
                     var lwCols = await GetTableColumnInfo(conn, "tblLawUpdates");
-                    var lwAllCols = lwCols.Values.OrderBy(c => c.OrdinalPosition).Select(c => c.Name).ToList();
-                    var lwColList = string.Join(", ", lwAllCols.Select(c => $"[{c}]"));
+                    var lwDataCols = lwCols.Values.Where(c => !c.IsIdentity).OrderBy(c => c.OrdinalPosition).Select(c => c.Name).ToList();
+                    var lwColList = string.Join(", ", lwDataCols.Select(c => $"[{c}]"));
                     var lwSelectSql = $"SELECT {lwColList} FROM [dbo].[tblLawUpdates] WHERE Year = @yr AND Quarter = @qn ORDER BY SysVersionId";
-
-                    sbLawUpdates.AppendLine("SET IDENTITY_INSERT [dbo].[tblLawUpdates] ON ");
-                    sbLawUpdates.AppendLine("GO");
                     using (var lwCmd = new SqlCommand(lwSelectSql, conn))
                     {
                         lwCmd.Parameters.AddWithValue("@yr", record.Year.ToString());
@@ -1377,22 +1380,27 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                         using var lwRdr = await lwCmd.ExecuteReaderAsync();
                         while (await lwRdr.ReadAsync())
                         {
-                            var valueParts = new List<string>();
-                            for (int i = 0; i < lwAllCols.Count; i++)
-                            {
-                                var info = lwCols[lwAllCols[i]];
-                                valueParts.Add(lwRdr.IsDBNull(i) ? "NULL" : FormatSqlLiteral(lwRdr.GetValue(i), info.DataType));
-                            }
-                            sbLawUpdates.Append($"INSERT [dbo].[tblLawUpdates] ({lwColList}) VALUES (")
-                                .Append(string.Join(", ", valueParts))
+                            var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                            for (int i = 0; i < lwDataCols.Count; i++)
+                                values[lwDataCols[i]] = lwRdr.IsDBNull(i) ? "NULL" : FormatSqlLiteral(lwRdr.GetValue(i), lwCols[lwDataCols[i]].DataType);
+
+                            var rowKey = $"[SysVersionId] = {values["SysVersionId"]} AND [Year] = {values["Year"]} AND [Quarter] = {values["Quarter"]}";
+                            sbLawUpdates.AppendLine($"IF EXISTS (SELECT 1 FROM [dbo].[tblLawUpdates] WHERE {rowKey})");
+                            sbLawUpdates.Append("    UPDATE [dbo].[tblLawUpdates] SET ")
+                                .Append(string.Join(", ", lwDataCols.Select(c => $"[{c}] = {values[c]}")))
+                                .AppendLine($" WHERE {rowKey}");
+                            sbLawUpdates.AppendLine("ELSE");
+                            sbLawUpdates.Append($"    INSERT [dbo].[tblLawUpdates] ({lwColList}) VALUES (")
+                                .Append(string.Join(", ", lwDataCols.Select(c => values[c])))
                                 .AppendLine(")");
                             sbLawUpdates.AppendLine("GO");
+                            lawUpdateRows++;
                         }
                     }
-                    sbLawUpdates.AppendLine("SET IDENTITY_INSERT [dbo].[tblLawUpdates] OFF");
-                    sbLawUpdates.AppendLine("GO");
+                    if (lawUpdateRows == 0)
+                        sbLawUpdates.AppendLine($"-- No tblLawUpdates rows for {record.Year} Q{quarterInt} yet (they are added by Push MDBs): clients will keep reporting the previous quarter.");
 
-                    onPremContent  = "USE [WebUpdates]\nGO\n" + sbOnPremDeletes  + sbOnPremData;
+                    onPremContent  = "USE [WebUpdates]\nGO\n" + sbOnPremDeletes  + sbLawUpdates + sbOnPremData;
                     offPremContent = "USE [WebUpdates]\nGO\n" + sbOffPremDeletes + sbLawUpdates + sbOffPremData;
                 } // close SQL connection before file I/O
 
@@ -1469,6 +1477,8 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                 }
 
                 var scriptMsg = $"Scripts generated: {onPremDocName}.sql and {offPremDocName}.sql";
+                if (lawUpdateRows == 0)
+                    scriptMsg += $" Warning: no tblLawUpdates rows for {record.Year} Q{quarterInt} yet - push the MDBs first, then generate the scripts again, or clients will keep reporting the previous quarter.";
                 await WriteDeployLog(id, "GenerateScript", "Success", scriptMsg);
                 return Json(new
                 {
