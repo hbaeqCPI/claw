@@ -198,12 +198,33 @@ public class MdbGenerator
     private static bool IsPatR10System(string systemType) =>
         systemType.Equals("PatR10v2.2", StringComparison.OrdinalIgnoreCase);
 
-    // The R4 Patent MDB is filled into an empty copy of the shipped patlaw9.mdb (same
-    // folder as the blank template) instead of tables created from SQL, so its keys,
-    // indexes, AutoNumber IDs, required flags, defaults, formats, field sizes and types
-    // match the original exactly. That file uses Access user-level security, so it is
-    // opened with the System.mdw workgroup.
-    private const string R4PatentLayoutTemplate = "R4_patlaw9_template.mdb";
+    // Every MDB is filled into an empty copy of the MDB shipped for that system and
+    // area (templates\layouts, next to the blank template; built from the 2026 Q3
+    // DevFS files) instead of tables created from SQL, so tables, column names, types,
+    // field sizes, AutoNumber IDs, keys, indexes, required flags, defaults and
+    // date/Yes-No formats match the shipped files exactly. Those files use Access
+    // user-level security, so they are opened with the System.mdw workgroup.
+    private static readonly Dictionary<string, (string Patent, string Trademark)> LayoutTemplates = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["R4"] = ("R4_patlaw9.mdb", "R4_TmkLaw9.mdb"),
+        ["PatR5-7"] = ("PatR5-7_patlaw9.mdb", ""),
+        ["TmkR5-8"] = ("", "TmkR5-8_TmkLaw9.mdb"),
+        ["PatR8-10"] = ("PatR8-10_patlaw10.mdb", ""),
+        ["TmkR9-10v2.2"] = ("", "TmkR9-10_TmkLaw10.mdb"),
+    };
+
+    // Layout template for a system and area, or null for a system without one
+    // (those still get tables created from SQL's column list).
+    private string? GetLayoutTemplate(string systemType, bool patent)
+    {
+        if (!LayoutTemplates.TryGetValue(systemType, out var names)) return null;
+        var name = patent ? names.Patent : names.Trademark;
+        if (string.IsNullOrEmpty(name)) return null;
+        var path = Path.Combine(Path.GetDirectoryName(_config.TemplatePath) ?? "", "layouts", name);
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"MDB layout template not found at: {path}");
+        return path;
+    }
 
     private static bool IsR4(string systemType) =>
         systemType.Equals("R4", StringComparison.OrdinalIgnoreCase);
@@ -258,14 +279,7 @@ public class MdbGenerator
             var baseName = GetPatMdbBaseName(systemType, prefix);
             var path = Path.Combine(_config.OutputFolder, $"{baseName}.mdb");
             if (File.Exists(path)) File.Delete(path);
-            string? layoutTemplate = null;
-            if (IsR4(systemType))
-            {
-                layoutTemplate = Path.Combine(Path.GetDirectoryName(_config.TemplatePath) ?? "", R4PatentLayoutTemplate);
-                if (!File.Exists(layoutTemplate))
-                    throw new FileNotFoundException($"R4 Patent layout template not found at: {layoutTemplate}");
-            }
-            await GenerateMdb(path, GetPatentTables(systemType), selectedSystems, systemType, lawUpdateYear, lawUpdateQuarter, layoutTemplate);
+            await GenerateMdb(path, GetPatentTables(systemType), selectedSystems, systemType, lawUpdateYear, lawUpdateQuarter, GetLayoutTemplate(systemType, true));
             generatedFiles.Add(path);
         }
 
@@ -274,7 +288,7 @@ public class MdbGenerator
             var baseName = GetTmkMdbBaseName(systemType, prefix);
             var path = Path.Combine(_config.OutputFolder, $"{baseName}.mdb");
             if (File.Exists(path)) File.Delete(path);
-            await GenerateMdb(path, GetTrademarkTables(systemType), selectedSystems, systemType, lawUpdateYear, lawUpdateQuarter);
+            await GenerateMdb(path, GetTrademarkTables(systemType), selectedSystems, systemType, lawUpdateYear, lawUpdateQuarter, GetLayoutTemplate(systemType, false));
             generatedFiles.Add(path);
         }
 
@@ -293,7 +307,7 @@ public class MdbGenerator
         {
             var systemMdw = Reader.ResolveSystemMdw();
             if (systemMdw == "")
-                throw new FileNotFoundException("System.mdw not found next to LawPortal.Mdb.exe; it is needed to fill the secured R4 Patent layout template.");
+                throw new FileNotFoundException("System.mdw not found next to LawPortal.Mdb.exe; it is needed to fill the secured MDB layout templates.");
             oleConnString += $"Jet OLEDB:System database={systemMdw};User Id=Admin;Password=;";
         }
 
@@ -308,8 +322,22 @@ public class MdbGenerator
             ? ReadMdbColumns(oleConn)
             : new Dictionary<string, Dictionary<string, (bool Nullable, int OleType)>>(StringComparer.OrdinalIgnoreCase);
 
+        if (layoutTemplate != null)
+        {
+            var notExported = layoutColumns.Keys.Where(t => !tables.Contains(t, StringComparer.OrdinalIgnoreCase)).ToList();
+            if (notExported.Any())
+                Console.Error.WriteLine($"Layout template tables with no export (left empty): {string.Join(", ", notExported)}");
+        }
+
         foreach (var tableName in tables)
         {
+            // The layout template decides which tables the MDB has
+            if (layoutTemplate != null && !layoutColumns.ContainsKey(tableName))
+            {
+                Console.Error.WriteLine($"Table {tableName}: not in the layout template, not exported.");
+                continue;
+            }
+
             try
             {
                 // Check if table exists in SQL Server
@@ -338,20 +366,23 @@ public class MdbGenerator
                     !c.Name.Equals("Systems", StringComparison.OrdinalIgnoreCase) &&
                     !c.Name.Equals("InternalRemarks", StringComparison.OrdinalIgnoreCase)).ToList();
 
+                // Without a layout template, these lists decide the columns; with one,
+                // the template's own columns do.
+                layoutColumns.TryGetValue(tableName, out var targetColumns);
+
                 // Apply per-table column whitelist if defined
-                if (TableColumnWhitelist.TryGetValue(tableName, out var whitelist))
+                if (targetColumns == null && TableColumnWhitelist.TryGetValue(tableName, out var whitelist))
                     exportColumns = exportColumns.Where(c => whitelist.Contains(c.Name)).ToList();
 
                 // Drop columns the R4 layout doesn't have
-                if (IsR4(systemType) && R4ExcludedColumns.TryGetValue(tableName, out var r4Excluded))
+                if (targetColumns == null && IsR4(systemType) && R4ExcludedColumns.TryGetValue(tableName, out var r4Excluded))
                     exportColumns = exportColumns.Where(c => !r4Excluded.Contains(c.Name)).ToList();
 
                 // Exclude PatR10v2.2-only columns for all other systems
-                if (!IsPatR10System(systemType) && PatR10OnlyColumns.TryGetValue(tableName, out var r10Only))
+                if (targetColumns == null && !IsPatR10System(systemType) && PatR10OnlyColumns.TryGetValue(tableName, out var r10Only))
                     exportColumns = exportColumns.Where(c => !r10Only.Contains(c.Name)).ToList();
 
                 // Use the template's own table when it has one; otherwise create it from SQL
-                layoutColumns.TryGetValue(tableName, out var targetColumns);
                 if (targetColumns != null)
                 {
                     var missing = exportColumns.Where(c => !targetColumns.ContainsKey(c.Name)).Select(c => c.Name).ToList();
@@ -371,7 +402,7 @@ public class MdbGenerator
                 using var reader = await dataCmd.ExecuteReaderAsync();
 
                 var systemsOrdinal = hasSystemsColumn ? reader.GetOrdinal("Systems") : -1;
-                int rowCount = 0;
+                int rowCount = 0, rejectedRows = 0;
                 var isLawUpdateTable = IsCountryLawUpdateTable(tableName);
 
                 while (await reader.ReadAsync())
@@ -440,7 +471,24 @@ public class MdbGenerator
 
                         insertCmd.Parameters.AddWithValue($"@p{i}", value ?? DBNull.Value);
                     }
-                    insertCmd.ExecuteNonQuery();
+
+                    // A layout template's keys and required fields can refuse a row; report
+                    // that row and keep going instead of losing the rest of the table.
+                    if (targetColumns != null)
+                    {
+                        try { insertCmd.ExecuteNonQuery(); }
+                        catch (OleDbException rowEx)
+                        {
+                            var rowText = string.Join(", ", exportColumns.Select((c, i) => $"{c.Name}={insertCmd.Parameters[i].Value}"));
+                            Console.Error.WriteLine($"Row not exported from {tableName} ({rowText}): {rowEx.Message}");
+                            rejectedRows++;
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        insertCmd.ExecuteNonQuery();
+                    }
                     rowCount++;
                 }
 
@@ -461,7 +509,8 @@ public class MdbGenerator
                     rowCount++;
                 }
 
-                Console.Error.WriteLine($"Table {tableName}: {rowCount} rows exported.");
+                Console.Error.WriteLine($"Table {tableName}: {rowCount} rows exported."
+                    + (rejectedRows > 0 ? $" {rejectedRows} rows refused by the layout template's keys (listed above)." : ""));
             }
             catch (Exception ex)
             {
@@ -474,12 +523,18 @@ public class MdbGenerator
     private static Dictionary<string, Dictionary<string, (bool Nullable, int OleType)>> ReadMdbColumns(OleDbConnection conn)
     {
         var result = new Dictionary<string, Dictionary<string, (bool Nullable, int OleType)>>(StringComparer.OrdinalIgnoreCase);
+        // Tables only: saved queries also list columns but are not export targets
+        var tables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var tableSchema = conn.GetOleDbSchemaTable(OleDbSchemaGuid.Tables, new object[] { null!, null!, null!, "TABLE" });
+        if (tableSchema != null)
+            foreach (DataRow row in tableSchema.Rows) tables.Add((string)row["TABLE_NAME"]);
+
         var schema = conn.GetOleDbSchemaTable(OleDbSchemaGuid.Columns, null);
         if (schema == null) return result;
         foreach (DataRow row in schema.Rows)
         {
             var table = (string)row["TABLE_NAME"];
-            if (table.StartsWith("MSys", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!tables.Contains(table) || table.StartsWith("MSys", StringComparison.OrdinalIgnoreCase)) continue;
             if (!result.TryGetValue(table, out var cols))
                 result[table] = cols = new Dictionary<string, (bool, int)>(StringComparer.OrdinalIgnoreCase);
             cols[(string)row["COLUMN_NAME"]] = ((bool)row["IS_NULLABLE"], Convert.ToInt32(row["DATA_TYPE"]));
