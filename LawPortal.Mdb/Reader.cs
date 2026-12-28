@@ -39,11 +39,7 @@ internal static class Reader
                 // The DevFS law MDBs use Access user-level security: without a workgroup
                 // file every SELECT fails with "no read permission". System.mdw ships next
                 // to this exe (mdbservice\System.mdw); the profile path is a dev fallback.
-                var systemMdw = new[]
-                {
-                    Path.Combine(AppContext.BaseDirectory, "System.mdw"),
-                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft", "Access", "System.mdw"),
-                }.FirstOrDefault(File.Exists) ?? "";
+                var systemMdw = ResolveSystemMdw();
                 Console.Error.WriteLine(systemMdw != "" ? $"Workgroup: {systemMdw}" : "Workgroup: none (secured MDBs will read as empty)");
                 var connStr = systemMdw != ""
                     ? $"Provider=Microsoft.Jet.OLEDB.4.0;Data Source={mdbPath};Jet OLEDB:System database={systemMdw};User Id=Admin;Password=;"
@@ -122,4 +118,12 @@ internal static class Reader
             return 1;
         }
     }
+
+    // Workgroup file for secured (user-level security) MDBs: mdbservice\System.mdw next
+    // to this exe, or the Access profile copy on a dev machine. "" when neither exists.
+    internal static string ResolveSystemMdw() => new[]
+    {
+        Path.Combine(AppContext.BaseDirectory, "System.mdw"),
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft", "Access", "System.mdw"),
+    }.FirstOrDefault(File.Exists) ?? "";
 }

@@ -198,6 +198,13 @@ public class MdbGenerator
     private static bool IsPatR10System(string systemType) =>
         systemType.Equals("PatR10v2.2", StringComparison.OrdinalIgnoreCase);
 
+    // The R4 Patent MDB is filled into an empty copy of the shipped patlaw9.mdb (same
+    // folder as the blank template) instead of tables created from SQL, so its keys,
+    // indexes, AutoNumber IDs, required flags, defaults, formats, field sizes and types
+    // match the original exactly. That file uses Access user-level security, so it is
+    // opened with the System.mdw workgroup.
+    private const string R4PatentLayoutTemplate = "R4_patlaw9_template.mdb";
+
     private static bool IsR4(string systemType) =>
         systemType.Equals("R4", StringComparison.OrdinalIgnoreCase);
 
@@ -251,7 +258,14 @@ public class MdbGenerator
             var baseName = GetPatMdbBaseName(systemType, prefix);
             var path = Path.Combine(_config.OutputFolder, $"{baseName}.mdb");
             if (File.Exists(path)) File.Delete(path);
-            await GenerateMdb(path, GetPatentTables(systemType), selectedSystems, systemType, lawUpdateYear, lawUpdateQuarter);
+            string? layoutTemplate = null;
+            if (IsR4(systemType))
+            {
+                layoutTemplate = Path.Combine(Path.GetDirectoryName(_config.TemplatePath) ?? "", R4PatentLayoutTemplate);
+                if (!File.Exists(layoutTemplate))
+                    throw new FileNotFoundException($"R4 Patent layout template not found at: {layoutTemplate}");
+            }
+            await GenerateMdb(path, GetPatentTables(systemType), selectedSystems, systemType, lawUpdateYear, lawUpdateQuarter, layoutTemplate);
             generatedFiles.Add(path);
         }
 
@@ -267,20 +281,32 @@ public class MdbGenerator
         return generatedFiles;
     }
 
-    private async Task GenerateMdb(string mdbPath, string[] tables, HashSet<string> selectedSystems, string systemType, string year, string qNum)
+    private async Task GenerateMdb(string mdbPath, string[] tables, HashSet<string> selectedSystems, string systemType, string year, string qNum, string? layoutTemplate = null)
     {
         if (!File.Exists(_config.TemplatePath))
             throw new FileNotFoundException($"Blank Access template not found at: {_config.TemplatePath}");
 
-        File.Copy(_config.TemplatePath, mdbPath, true);
+        File.Copy(layoutTemplate ?? _config.TemplatePath, mdbPath, true);
 
         var oleConnString = $"Provider=Microsoft.Jet.OLEDB.4.0;Data Source={mdbPath};";
+        if (layoutTemplate != null)
+        {
+            var systemMdw = Reader.ResolveSystemMdw();
+            if (systemMdw == "")
+                throw new FileNotFoundException("System.mdw not found next to LawPortal.Mdb.exe; it is needed to fill the secured R4 Patent layout template.");
+            oleConnString += $"Jet OLEDB:System database={systemMdw};User Id=Admin;Password=;";
+        }
 
         using var sqlConn = new SqlConnection(_config.SqlConnectionString);
         await sqlConn.OpenAsync();
 
         using var oleConn = new OleDbConnection(oleConnString);
         oleConn.Open();
+
+        // Tables the layout template already defines: name -> column -> (nullable, OLE DB type)
+        var layoutColumns = layoutTemplate != null
+            ? ReadMdbColumns(oleConn)
+            : new Dictionary<string, Dictionary<string, (bool Nullable, int OleType)>>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var tableName in tables)
         {
@@ -324,10 +350,19 @@ public class MdbGenerator
                 if (!IsPatR10System(systemType) && PatR10OnlyColumns.TryGetValue(tableName, out var r10Only))
                     exportColumns = exportColumns.Where(c => !r10Only.Contains(c.Name)).ToList();
 
-                // Create table in Access (without Systems column)
-                var createSql = BuildCreateTableSql(tableName, exportColumns);
-                using (var oleCmd = new OleDbCommand(createSql, oleConn))
+                // Use the template's own table when it has one; otherwise create it from SQL
+                layoutColumns.TryGetValue(tableName, out var targetColumns);
+                if (targetColumns != null)
                 {
+                    var missing = exportColumns.Where(c => !targetColumns.ContainsKey(c.Name)).Select(c => c.Name).ToList();
+                    if (missing.Any())
+                        Console.Error.WriteLine($"Table {tableName}: not in the layout template, not exported: {string.Join(", ", missing)}");
+                    exportColumns = exportColumns.Where(c => targetColumns.ContainsKey(c.Name)).ToList();
+                }
+                else
+                {
+                    var createSql = BuildCreateTableSql(tableName, exportColumns);
+                    using var oleCmd = new OleDbCommand(createSql, oleConn);
                     oleCmd.ExecuteNonQuery();
                 }
 
@@ -396,6 +431,13 @@ public class MdbGenerator
                             value = boolVal ? (short)-1 : (short)0;
                         }
 
+                        // Template columns marked Required take their empty value instead of Null
+                        if (value == DBNull.Value && targetColumns != null
+                            && targetColumns.TryGetValue(exportColumns[i].Name, out var target) && !target.Nullable)
+                        {
+                            value = RequiredEmptyValue(target.OleType);
+                        }
+
                         insertCmd.Parameters.AddWithValue($"@p{i}", value ?? DBNull.Value);
                     }
                     insertCmd.ExecuteNonQuery();
@@ -427,6 +469,36 @@ public class MdbGenerator
             }
         }
     }
+
+    // Columns of every user table in an open MDB: table -> column -> (nullable, OLE DB type)
+    private static Dictionary<string, Dictionary<string, (bool Nullable, int OleType)>> ReadMdbColumns(OleDbConnection conn)
+    {
+        var result = new Dictionary<string, Dictionary<string, (bool Nullable, int OleType)>>(StringComparer.OrdinalIgnoreCase);
+        var schema = conn.GetOleDbSchemaTable(OleDbSchemaGuid.Columns, null);
+        if (schema == null) return result;
+        foreach (DataRow row in schema.Rows)
+        {
+            var table = (string)row["TABLE_NAME"];
+            if (table.StartsWith("MSys", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!result.TryGetValue(table, out var cols))
+                result[table] = cols = new Dictionary<string, (bool, int)>(StringComparer.OrdinalIgnoreCase);
+            cols[(string)row["COLUMN_NAME"]] = ((bool)row["IS_NULLABLE"], Convert.ToInt32(row["DATA_TYPE"]));
+        }
+        return result;
+    }
+
+    // Empty value for a Required column: "" for text, No for Yes/No, 0 for numbers.
+    // Anything else (dates) stays Null and the insert reports it.
+    private static object RequiredEmptyValue(int oleType) => (OleDbType)oleType switch
+    {
+        OleDbType.WChar or OleDbType.VarWChar or OleDbType.LongVarWChar
+            or OleDbType.Char or OleDbType.VarChar or OleDbType.LongVarChar => "",
+        OleDbType.Boolean => (short)0,
+        OleDbType.TinyInt or OleDbType.UnsignedTinyInt or OleDbType.SmallInt or OleDbType.Integer
+            or OleDbType.BigInt or OleDbType.Single or OleDbType.Double or OleDbType.Currency
+            or OleDbType.Decimal or OleDbType.Numeric => 0,
+        _ => DBNull.Value
+    };
 
     // Year/Quarter of the CountryLawUpdate row: the current year and quarter (see GenerateAsync).
     private static object LawUpdateValue(string column, object value, string year, string qNum)
