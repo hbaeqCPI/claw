@@ -1257,6 +1257,7 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                     return BadRequest("Could not find or create the document folder for this release.");
 
                 var debugInfo = new List<string>();
+                var deployNotes = new List<string>();
                 int addedCount = 0;
                 foreach (var filePath in files)
                 {
@@ -1342,12 +1343,19 @@ namespace LawPortal.Web.Areas.Releases.Controllers
 
                     debugInfo.Add($"{fileName} -> FolderId={rootFolder.FolderId}, DocFileId={docFile.FileId}, DocFileName={docFile.DocFileName}");
                     addedCount++;
+
+                    // Point this quarter's deploy at the new file, so Populate Tables (and the
+                    // script built from it) uses the MDB just generated instead of an older one.
+                    var deployNote = await SelectMdbOnDeploy(release, docDocument.DocName, rootFolder.FolderId, userName);
+                    if (deployNote != null) deployNotes.Add(deployNote);
                 }
 
                 // Clean up temp folder
                 try { Directory.Delete(tempFolder, true); } catch { }
 
                 var msg = $"MDB files generated successfully. {addedCount} file(s) added to Documents.";
+                if (deployNotes.Any())
+                    msg += " " + string.Join(" ", deployNotes);
                 if (debugInfo.Any())
                     msg += " [" + string.Join("; ", debugInfo) + "]";
                 return Ok(new { success = msg });
@@ -1355,6 +1363,54 @@ namespace LawPortal.Web.Areas.Releases.Controllers
             catch (Exception ex)
             {
                 return BadRequest($"Error generating MDB files: {ex.Message}");
+            }
+        }
+
+        // Deploy screen MDB slot for a release system type and side (see Deploy/_DetailContent).
+        private static string? DeployMdbColumn(string systemType, bool isPat) => systemType switch
+        {
+            "R4" => isPat ? "PatVer9And10MdbId" : "TmkVer9And10MdbId",
+            "PatR5-7" when isPat => "PatR5MdbId",
+            "TmkR5-8" when !isPat => "TmkR5MdbId",
+            "PatR8-10" when isPat => "PatR8MdbId",
+            "TmkR9-10v2.2" when !isPat => "TmkR9MdbId",
+            _ => null
+        };
+
+        // Selects a newly generated MDB on the unlocked deploy record of the release's year and
+        // quarter. Returns a line for the toast, or null when there is no such deploy.
+        private async Task<string?> SelectMdbOnDeploy(Release release, string? docName, int folderId, string userName)
+        {
+            try
+            {
+                var isPat = (docName ?? "").Contains("Pat", StringComparison.OrdinalIgnoreCase);
+                var column = DeployMdbColumn(release.SystemType ?? "", isPat);
+                if (column == null) return null;
+
+                var docId = await _documentService.DocDocuments.AsNoTracking()
+                    .Where(d => d.FolderId == folderId && d.DocName == docName)
+                    .OrderByDescending(d => d.DocId)
+                    .Select(d => (int?)d.DocId)
+                    .FirstOrDefaultAsync();
+                if (docId == null) return null;
+
+                using var conn = new SqlConnection(_config.GetConnectionString("DefaultConnection"));
+                await conn.OpenAsync();
+                using var cmd = new SqlCommand($@"
+                    UPDATE tblDeployPassword SET [{column}] = @doc, UpdatedBy = @user, LastUpdate = GETDATE()
+                    WHERE [Year] = @yr AND Quarter = @qtr AND ISNULL(IsLocked, 0) = 0", conn);
+                cmd.Parameters.AddWithValue("@doc", docId.Value);
+                cmd.Parameters.AddWithValue("@user", userName ?? "");
+                cmd.Parameters.AddWithValue("@yr", release.Year);
+                cmd.Parameters.AddWithValue("@qtr", release.Quarter ?? "");
+                var updated = await cmd.ExecuteNonQueryAsync();
+                return updated > 0
+                    ? $"{docName} is now selected on the {release.Year} {release.Quarter} deploy: run Populate Tables before generating the script."
+                    : null;
+            }
+            catch (Exception ex)
+            {
+                return $"(The {release.Year} {release.Quarter} deploy could not be pointed at {docName}: {ex.Message})";
             }
         }
 

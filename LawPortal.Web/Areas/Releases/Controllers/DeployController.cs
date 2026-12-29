@@ -1289,6 +1289,16 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                 if (record == null)
                     return new JsonBadRequest(new { errors = new[] { $"Deployment {id} no longer exists." } });
 
+                // The script is built from the upd* tables, which only Populate Tables refills.
+                // Refuse to build it from tables older than the MDBs now selected, or the
+                // script silently ships last run's data.
+                var stale = await StalePopulateReason(record);
+                if (stale != null)
+                {
+                    await WriteDeployLog(id, "GenerateScript", "Error", stale);
+                    return new JsonBadRequest(new { errors = new[] { stale } });
+                }
+
                 var connStr = _config.GetConnectionString("DefaultConnection") ?? "";
                 var quarterInt = ParseQuarterNumber(record.Quarter);
 
@@ -1502,6 +1512,37 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                 await WriteDeployLog(id, "GenerateScript", "Error", "Generate Script failed: " + ex.Message);
                 return new JsonBadRequest(new { errors = new[] { "Generate Script failed: " + ex.Message } });
             }
+        }
+
+        // Why the upd* tables don't hold the selected MDBs yet (null when they do): no
+        // successful Populate Tables, a selected MDB deleted, or one generated after it.
+        private async Task<string?> StalePopulateReason(DeployPassword record)
+        {
+            var lastPopulate = await _deployLogService.QueryableList.AsNoTracking()
+                .Where(l => l.DeployPasswordId == record.DeployPasswordId && l.Action == "PopulateTables" && l.Status == "Success")
+                .MaxAsync(l => (DateTime?)l.PerformedAt);
+            if (lastPopulate == null)
+                return "Run Populate Tables first: the script is built from the tables it fills.";
+
+            var slots = new (int? DocId, string Label)[]
+            {
+                (record.PatVer9And10MdbId, "Mdbs/Pat/Ver9and10"), (record.PatR5MdbId, "Mdbs/Pat/R5"), (record.PatR8MdbId, "Mdbs/Pat/R8"),
+                (record.TmkVer9And10MdbId, "Mdbs/Tmk/Ver9and10"), (record.TmkR5MdbId, "Mdbs/Tmk/R5"), (record.TmkR9MdbId, "Mdbs/Tmk/R9")
+            };
+            var ids = slots.Where(s => s.DocId != null).Select(s => s.DocId!.Value).ToList();
+            var docs = await _documentService.DocDocuments.AsNoTracking()
+                .Where(d => ids.Contains(d.DocId))
+                .Select(d => new { d.DocId, d.DocName, d.DateCreated })
+                .ToListAsync();
+
+            var missing = slots.Where(s => s.DocId != null && docs.All(d => d.DocId != s.DocId)).Select(s => s.Label).ToList();
+            if (missing.Any())
+                return $"The MDB selected for {string.Join(", ", missing)} no longer exists. Select the current MDB, save, and run Populate Tables before generating the script.";
+
+            var newer = docs.Where(d => d.DateCreated > lastPopulate).Select(d => d.DocName).ToList();
+            if (newer.Any())
+                return $"{string.Join(", ", newer)} {(newer.Count == 1 ? "was" : "were")} generated after the last Populate Tables ({lastPopulate:g}). Run Populate Tables first so the script carries the current data.";
+            return null;
         }
 
         private static string DeduplicateScriptName(string baseName, List<string> existingNames)

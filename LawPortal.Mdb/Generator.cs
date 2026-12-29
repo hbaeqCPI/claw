@@ -248,9 +248,15 @@ public class MdbGenerator
         return $"{prefix}_TmkLaw9";
     }
 
+    // This release's quarter as 20264 (2026 Q4): removals are found against the newest
+    // hist_ snapshot before it. No year given = compare with the newest snapshot.
+    private readonly int _currentQuarterKey;
+
     public MdbGenerator(GeneratorConfig config)
     {
         _config = config;
+        var q = int.TryParse((config.Quarter ?? "").Trim().TrimStart('Q', 'q'), out var qn) ? qn : 1;
+        _currentQuarterKey = config.Year > 0 ? config.Year * 10 + q : int.MaxValue;
     }
 
     public async Task<List<string>> GenerateAsync()
@@ -398,42 +404,19 @@ public class MdbGenerator
                 }
 
                 // Read and insert data
-                using var dataCmd = new SqlCommand($"SELECT * FROM [{tableName}]", sqlConn);
-                using var reader = await dataCmd.ExecuteReaderAsync();
-
-                var systemsOrdinal = hasSystemsColumn ? reader.GetOrdinal("Systems") : -1;
-                int rowCount = 0, rejectedRows = 0;
+                int rowCount = 0, rejectedRows = 0, addedRows = 0;
                 var isLawUpdateTable = IsCountryLawUpdateTable(tableName);
 
-                while (await reader.ReadAsync())
+                // Inserts one SQL row into the MDB table; false when the layout template refuses it.
+                bool InsertRow(IDataRecord rec)
                 {
-                    // CountryLawUpdate: exactly one row (whatever system it was tagged with),
-                    // stamped with this release's Year/Quarter below.
-                    if (isLawUpdateTable && rowCount > 0)
-                        break;
-
-                    // Strict system filtering: only include records whose Systems field
-                    // contains at least one of the selected systems
-                    if (!isLawUpdateTable && hasSystemsColumn && selectedSystems.Any())
-                    {
-                        var rowSystems = reader.IsDBNull(systemsOrdinal) ? "" : reader.GetString(systemsOrdinal);
-                        if (string.IsNullOrWhiteSpace(rowSystems))
-                            continue; // Skip records with no system assigned
-
-                        var rowIndividualSystems = rowSystems.Split(',', StringSplitOptions.RemoveEmptyEntries)
-                            .Select(s => s.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-                        if (!selectedSystems.Any(s => rowIndividualSystems.Contains(s)))
-                            continue; // Skip records that don't match any selected system
-                    }
-
                     // Insert row using the same export columns (no timestamp, no Systems)
                     var insertSql = BuildInsertSql(tableName, exportColumns);
                     using var insertCmd = new OleDbCommand(insertSql, oleConn);
                     for (int i = 0; i < exportColumns.Count; i++)
                     {
-                        var ordinal = reader.GetOrdinal(exportColumns[i].Name);
-                        object value = reader.IsDBNull(ordinal) ? DBNull.Value : reader.GetValue(ordinal);
+                        var ordinal = rec.GetOrdinal(exportColumns[i].Name);
+                        object value = rec.IsDBNull(ordinal) ? DBNull.Value : rec.GetValue(ordinal);
 
                         // Attribute every change in the shipped MDB to a single alias
                         // ("LawUpdate") instead of the individual editor. The real editor
@@ -482,17 +465,68 @@ public class MdbGenerator
                             var rowText = string.Join(", ", exportColumns.Select((c, i) => $"{c.Name}={insertCmd.Parameters[i].Value}"));
                             Console.Error.WriteLine($"Row not exported from {tableName} ({rowText}): {rowEx.Message}");
                             rejectedRows++;
-                            continue;
+                            return false;
                         }
                     }
                     else
                     {
                         insertCmd.ExecuteNonQuery();
                     }
-                    rowCount++;
+                    return true;
                 }
 
-                reader.Close();
+                using (var dataCmd = new SqlCommand($"SELECT * FROM [{tableName}]", sqlConn))
+                using (var reader = await dataCmd.ExecuteReaderAsync())
+                {
+                    var systemsOrdinal = hasSystemsColumn ? reader.GetOrdinal("Systems") : -1;
+
+                    while (await reader.ReadAsync())
+                    {
+                        // CountryLawUpdate: exactly one row (whatever system it was tagged with),
+                        // stamped with this release's Year/Quarter below.
+                        if (isLawUpdateTable && rowCount > 0)
+                            break;
+
+                        // Strict system filtering: only include records whose Systems field
+                        // contains at least one of the selected systems
+                        if (!isLawUpdateTable && hasSystemsColumn && selectedSystems.Any())
+                        {
+                            var rowSystems = reader.IsDBNull(systemsOrdinal) ? "" : reader.GetString(systemsOrdinal);
+                            if (string.IsNullOrWhiteSpace(rowSystems))
+                                continue; // Skip records with no system assigned
+
+                            var rowIndividualSystems = rowSystems.Split(',', StringSplitOptions.RemoveEmptyEntries)
+                                .Select(s => s.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                            if (!selectedSystems.Any(s => rowIndividualSystems.Contains(s)))
+                                continue; // Skip records that don't match any selected system
+                        }
+
+                        if (InsertRow(reader)) rowCount++;
+                    }
+                }
+
+                // Rows the clients need that the table's own Systems-tagged rows don't carry
+                // (see BuildSupplementCommand): base rows missing from the _Ext tables the R5+
+                // clients read, CountryLaws other shipped rows refer to, and deletes for rows
+                // removed since the last locked quarter.
+                if (hasSystemsColumn && selectedSystems.Any())
+                {
+                    using var supplementCmd = await BuildSupplementCommand(sqlConn, tableName, systemType, selectedSystems, exportColumns);
+                    if (supplementCmd != null)
+                    {
+                        using var supplement = await supplementCmd.ExecuteReaderAsync();
+                        while (await supplement.ReadAsync())
+                        {
+                            if (!InsertRow(supplement)) continue;
+                            rowCount++;
+                            addedRows++;
+                            Console.Error.WriteLine($"Added to {tableName}: " + string.Join(", ",
+                                exportColumns.Where(c => KeyColumnNames.Contains(c.Name))
+                                    .Select(c => $"{c.Name}={supplement[c.Name]}")));
+                        }
+                    }
+                }
 
                 // No row in SQL at all - still ship the Year/Quarter marker row
                 if (isLawUpdateTable && rowCount == 0)
@@ -510,6 +544,7 @@ public class MdbGenerator
                 }
 
                 Console.Error.WriteLine($"Table {tableName}: {rowCount} rows exported."
+                    + (addedRows > 0 ? $" {addedRows} of them added for the clients (listed above)." : "")
                     + (rejectedRows > 0 ? $" {rejectedRows} rows refused by the layout template's keys (listed above)." : ""));
             }
             catch (Exception ex)
@@ -517,6 +552,232 @@ public class MdbGenerator
                 Console.Error.WriteLine($"Error exporting table {tableName}: {ex.Message}");
             }
         }
+    }
+
+    // ── Supplemental rows ────────────────────────────────────────────────────────
+    // The clients' law-update procedures apply the shipped tables like this:
+    //   * R5 and later read only the _Ext designation tables (DesCaseType_Ext,
+    //     DesCaseTypeDelete_Ext, DesCaseTypeFields_Ext, DesCaseTypeFieldsDelete_Ext), and
+    //     insert a Patent CountryLaw only when it also has a CountryLaw_Ext row.
+    //   * Any Due / Exp / designation row whose Country + CaseType has no shipped CountryLaw
+    //     makes the client create a blank CountryLaw with "<Country> <CaseType>" in UserRemarks.
+    //   * Rows are removed only when a Delete table lists them (Due rows excepted: those are
+    //     replaced wholesale).
+    // So a designation or CountryLaw added in the base table only, or a row deleted without a
+    // Delete entry, never reached the clients. The supplement adds, per table, the rows that
+    // close those gaps; rows the table already ships for this system are never duplicated.
+
+    // Key columns of the tables the supplement adds rows to (used for the log lines).
+    private static readonly HashSet<string> KeyColumnNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Country", "CaseType", "Area", "IntlCode", "DesCountry", "DesCaseType", "FromField", "ToField",
+        "Type", "BasedOn", "Yr", "Mo", "EffBasedOn", "EffStartDate", "EffEndDate"
+    };
+
+    private enum KeyKind { Text, NullableText, NullableDate }
+
+    private static readonly (string Col, KeyKind Kind)[] ExpKey =
+    {
+        ("Country", KeyKind.Text), ("CaseType", KeyKind.Text), ("Type", KeyKind.Text), ("BasedOn", KeyKind.NullableText),
+        ("Yr", KeyKind.Text), ("Mo", KeyKind.Text), ("EffBasedOn", KeyKind.NullableText),
+        ("EffStartDate", KeyKind.NullableDate), ("EffEndDate", KeyKind.NullableDate)
+    };
+    private static readonly (string Col, KeyKind Kind)[] DesKey =
+        { ("IntlCode", KeyKind.Text), ("CaseType", KeyKind.Text), ("DesCountry", KeyKind.Text), ("DesCaseType", KeyKind.Text) };
+    private static readonly (string Col, KeyKind Kind)[] FieldsKey =
+        { ("DesCaseType", KeyKind.Text), ("FromField", KeyKind.Text), ("ToField", KeyKind.Text) };
+    private static readonly (string Col, KeyKind Kind)[] AreaKey = { ("Area", KeyKind.Text) };
+    private static readonly (string Col, KeyKind Kind)[] AreaCountryKey = { ("Area", KeyKind.Text), ("Country", KeyKind.Text) };
+    private static readonly (string Col, KeyKind Kind)[] LawKey = { ("Country", KeyKind.Text), ("CaseType", KeyKind.Text) };
+
+    // a.key = b.key for every key column (Null matches Null where the client's own match does).
+    private static string KeyMatch((string Col, KeyKind Kind)[] key, string a, string b) =>
+        string.Join(" AND ", key.Select(k => k.Kind switch
+        {
+            KeyKind.NullableText => $"ISNULL({a}.[{k.Col}], '') = ISNULL({b}.[{k.Col}], '')",
+            KeyKind.NullableDate => $"({a}.[{k.Col}] = {b}.[{k.Col}] OR ({a}.[{k.Col}] IS NULL AND {b}.[{k.Col}] IS NULL))",
+            _ => $"{a}.[{k.Col}] = {b}.[{k.Col}]"
+        }));
+
+    private static string KeyList((string Col, KeyKind Kind)[] key, string alias) =>
+        string.Join(", ", key.Select(k => $"{alias}.[{k.Col}]"));
+
+    // Snapshot order key of a hist_ row: 2026 Q3 -> 20263.
+    private static string SnapshotKey(string alias) =>
+        $"({alias}.SnapshotYear * 10 + TRY_CAST(RIGHT({alias}.SnapshotQuarter, 1) AS int))";
+
+    // Builds the query returning the rows to add to tableName for this system, or null when the
+    // table gets none. Every column of exportColumns is returned under its own name.
+    private async Task<SqlCommand?> BuildSupplementCommand(SqlConnection conn, string tableName, string systemType,
+        HashSet<string> tags, List<ColumnInfo> exportColumns)
+    {
+        string side;
+        if (tableName.StartsWith("tblPat", StringComparison.OrdinalIgnoreCase)) side = "Pat";
+        else if (tableName.StartsWith("tblTmk", StringComparison.OrdinalIgnoreCase)) side = "Tmk";
+        else return null;
+        var name = tableName.Substring(6);
+        var ext = !IsR4(systemType);
+        var tagList = tags.ToList();
+
+        // Row of alias carries one of this release's system tags
+        string T(string alias) => "(" + string.Join(" OR ", tagList.Select((_, i) =>
+            $"',' + REPLACE(ISNULL({alias}.Systems, ''), ' ', '') + ',' LIKE @tag{i}")) + ")";
+
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var tcmd = new SqlCommand("SELECT name FROM sys.tables", conn))
+        using (var tr = await tcmd.ExecuteReaderAsync())
+            while (await tr.ReadAsync()) existing.Add(tr.GetString(0));
+        var columnCache = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        async Task<HashSet<string>> Cols(string table)
+        {
+            if (!columnCache.TryGetValue(table, out var set))
+                columnCache[table] = set = (await GetTableColumns(conn, table)).Select(c => c.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            return set;
+        }
+
+        // SELECT list over exportColumns: expr(col) or a default (audit stamps get today / the
+        // LawUpdate alias, a "...New" column of a Delete table repeats its key column).
+        async Task<string> SelectList(string alias, string? sourceTable, Func<string, string?>? expr = null)
+        {
+            var src = sourceTable != null ? await Cols(sourceTable) : new HashSet<string>();
+            return string.Join(", ", exportColumns.Select(c =>
+            {
+                var e = expr?.Invoke(c.Name);
+                if (e == null && src.Contains(c.Name)) e = $"{alias}.[{c.Name}]";
+                if (e == null && c.Name.EndsWith("New", StringComparison.OrdinalIgnoreCase)
+                    && src.Contains(c.Name[..^3])) e = $"{alias}.[{c.Name[..^3]}]";
+                if (e == null && DateOnlyColumns.Contains(c.Name)) e = "CAST(GETDATE() AS date)";
+                if (e == null && AliasColumns.Contains(c.Name)) e = $"'{LawUpdateAlias}'";
+                return $"{e ?? "NULL"} AS [{c.Name}]";
+            }));
+        }
+
+        // Country + CaseType pairs the shipped Due / Exp / designation rows refer to
+        string RefsCte()
+        {
+            var parts = new List<string> { $"SELECT Country, CaseType FROM tbl{side}CountryDue x WHERE {T("x")}" };
+            if (side == "Pat") parts.Add($"SELECT Country, CaseType FROM tblPatCountryExp x WHERE {T("x")}");
+            foreach (var des in ext ? new[] { $"tbl{side}DesCaseType_Ext", $"tbl{side}DesCaseType" } : new[] { $"tbl{side}DesCaseType" })
+            {
+                parts.Add($"SELECT IntlCode, CaseType FROM {des} x WHERE {T("x")}");
+                parts.Add($"SELECT DesCountry, DesCaseType FROM {des} x WHERE {T("x")}");
+            }
+            return $"refs (Country, CaseType) AS ({string.Join(" UNION ", parts)})";
+        }
+
+        // Rows removed since the last locked quarter (hist_ snapshot before this release's
+        // quarter) that are not in the table's Delete counterpart: (now tables, hist tables, key).
+        async Task<List<string>> RemovedRows((string Col, KeyKind Kind)[] key, string[] nowTables, string[] histSources)
+        {
+            var parts = new List<string>();
+            foreach (var src in histSources)
+            {
+                var hist = "hist_" + src;
+                if (!existing.Contains(hist)) continue;
+                var notNow = string.Join(" ", nowTables.Select(n => $"AND NOT EXISTS (SELECT 1 FROM {n} s WHERE {KeyMatch(key, "s", "h")} AND {T("s")})"));
+                parts.Add($@"SELECT {await SelectList("h", hist, c => c.Equals("CExpId", StringComparison.OrdinalIgnoreCase) ? "NULL" : null)}
+                    FROM {hist} h
+                    WHERE {T("h")} {notNow}
+                      AND {SnapshotKey("h")} = (SELECT MAX({SnapshotKey("p")}) FROM {hist} p WHERE {SnapshotKey("p")} < @cur)");
+            }
+            return parts;
+        }
+
+        // Union of candidate rows, one per key, none the table already ships for this system
+        async Task<string?> Distinct((string Col, KeyKind Kind)[] key, List<string> parts, string? numberColumn = null)
+        {
+            if (parts.Count == 0) return null;
+            var outer = await SelectList("z", tableName, c =>
+                numberColumn != null && c.Equals(numberColumn, StringComparison.OrdinalIgnoreCase)
+                    ? $"(SELECT ISNULL(MAX([{numberColumn}]), 0) FROM {tableName}) + ROW_NUMBER() OVER (ORDER BY {KeyList(key, "z")})"
+                    : null);
+            return $@"SELECT {outer} FROM (
+                    SELECT u.*, ROW_NUMBER() OVER (PARTITION BY {KeyList(key, "u")} ORDER BY (SELECT NULL)) AS rn
+                    FROM ({string.Join(" UNION ALL ", parts)}) u) z
+                WHERE z.rn = 1 AND NOT EXISTS (SELECT 1 FROM {tableName} m WHERE {KeyMatch(key, "m", "z")} AND {T("m")})";
+        }
+
+        string? sql = null;
+        switch (name)
+        {
+            // The real CountryLaw for every Country + CaseType another shipped row refers to,
+            // so the client never makes a blank one with the pair in UserRemarks.
+            case "CountryLaw":
+                sql = $@"WITH {RefsCte()}
+                    SELECT {await SelectList("c", tableName)} FROM (
+                        SELECT c0.*, ROW_NUMBER() OVER (PARTITION BY c0.Country, c0.CaseType ORDER BY c0.Systems) AS rn
+                        FROM {tableName} c0
+                        WHERE EXISTS (SELECT 1 FROM refs r WHERE r.Country = c0.Country AND r.CaseType = c0.CaseType)
+                          AND NOT EXISTS (SELECT 1 FROM {tableName} m WHERE {KeyMatch(LawKey, "m", "c0")} AND {T("m")})) c
+                    WHERE c.rn = 1";
+                break;
+
+            // R5+ Patent clients insert a CountryLaw only with its CountryLaw_Ext row: one for
+            // every shipped CountryLaw (Label Tax Sched from another _Ext row of the pair, else
+            // the CountryLaw's own, else the clients' default).
+            case "CountryLaw_Ext" when side == "Pat" && ext:
+                sql = $@"WITH {RefsCte()},
+                    k (Country, CaseType) AS (
+                        SELECT Country, CaseType FROM tblPatCountryLaw m WHERE {T("m")}
+                        UNION SELECT r.Country, r.CaseType FROM refs r
+                              WHERE EXISTS (SELECT 1 FROM tblPatCountryLaw c WHERE c.Country = r.Country AND c.CaseType = r.CaseType))
+                    SELECT {await SelectList("k", null, c => c.ToLowerInvariant() switch
+                    {
+                        "country" => "k.Country",
+                        "casetype" => "k.CaseType",
+                        "labeltaxsched" => $@"COALESCE(
+                            (SELECT TOP 1 e.LabelTaxSched FROM tblPatCountryLaw_Ext e WHERE {KeyMatch(LawKey, "e", "k")} AND NULLIF(e.LabelTaxSched, '') IS NOT NULL),
+                            (SELECT TOP 1 c.LabelTaxSched FROM tblPatCountryLaw c WHERE {KeyMatch(LawKey, "c", "k")} AND NULLIF(c.LabelTaxSched, '') IS NOT NULL ORDER BY CASE WHEN {T("c")} THEN 0 ELSE 1 END),
+                            'Tax Schedule')",
+                        _ => null
+                    })}
+                    FROM k WHERE NOT EXISTS (SELECT 1 FROM tblPatCountryLaw_Ext e WHERE {KeyMatch(LawKey, "e", "k")} AND {T("e")})";
+                break;
+
+            // R5+ clients read designations from _Ext only: ship the base designations too.
+            case "DesCaseType_Ext" when ext:
+                sql = await Distinct(DesKey, new List<string>
+                {
+                    $"SELECT {await SelectList("b", $"tbl{side}DesCaseType", c => c.Equals("GenApp", StringComparison.OrdinalIgnoreCase) ? "CAST(1 AS bit)" : null)} FROM tbl{side}DesCaseType b WHERE {T("b")}"
+                });
+                break;
+
+            // Base designation deletes and designations removed since the last locked quarter
+            case "DesCaseTypeDelete_Ext" when ext:
+            {
+                var parts = new List<string> { $"SELECT {await SelectList("d", $"tbl{side}DesCaseTypeDelete")} FROM tbl{side}DesCaseTypeDelete d WHERE {T("d")}" };
+                parts.AddRange(await RemovedRows(DesKey,
+                    new[] { $"tbl{side}DesCaseType_Ext", $"tbl{side}DesCaseType" },
+                    new[] { $"tbl{side}DesCaseType_Ext", $"tbl{side}DesCaseType" }));
+                sql = await Distinct(DesKey, parts);
+                break;
+            }
+            case "DesCaseTypeDelete" when !ext:
+                sql = await Distinct(DesKey, await RemovedRows(DesKey, new[] { $"tbl{side}DesCaseType" }, new[] { $"tbl{side}DesCaseType" }));
+                break;
+            case "DesCaseTypeFieldsDelete_Ext" when ext:
+                sql = await Distinct(FieldsKey, await RemovedRows(FieldsKey, new[] { $"tbl{side}DesCaseTypeFields_Ext" }, new[] { $"tbl{side}DesCaseTypeFields_Ext" }));
+                break;
+            case "DesCaseTypeFieldsDelete" when !ext:
+                sql = await Distinct(FieldsKey, await RemovedRows(FieldsKey, new[] { $"tbl{side}DesCaseTypeFields" }, new[] { $"tbl{side}DesCaseTypeFields" }));
+                break;
+            case "AreaDelete":
+                sql = await Distinct(AreaKey, await RemovedRows(AreaKey, new[] { $"tbl{side}Area" }, new[] { $"tbl{side}Area" }));
+                break;
+            case "AreaCountryDelete":
+                sql = await Distinct(AreaCountryKey, await RemovedRows(AreaCountryKey, new[] { $"tbl{side}AreaCountry" }, new[] { $"tbl{side}AreaCountry" }));
+                break;
+            case "CountryExpDelete" when side == "Pat":
+                sql = await Distinct(ExpKey, await RemovedRows(ExpKey, new[] { "tblPatCountryExp" }, new[] { "tblPatCountryExp" }), "CExpId");
+                break;
+        }
+        if (sql == null) return null;
+
+        var cmd = new SqlCommand(sql, conn) { CommandTimeout = 300 };
+        for (int i = 0; i < tagList.Count; i++)
+            cmd.Parameters.AddWithValue($"@tag{i}", $"%,{tagList[i]},%");
+        cmd.Parameters.AddWithValue("@cur", _currentQuarterKey);
+        return cmd;
     }
 
     // Columns of every user table in an open MDB: table -> column -> (nullable, OLE DB type)
