@@ -1263,17 +1263,10 @@ namespace LawPortal.Web.Areas.Releases.Controllers
         }
 
         /// <summary>
-        /// Set to true to have Generate Script also produce the OffPrem script (upd8 / upd9
-        /// tables). Off for now: only the OnPrem script is needed. The OffPrem logic below
-        /// is kept as is so it can be switched back on.
-        /// </summary>
-        private static readonly bool GenerateOffPremScript = false;
-
-        /// <summary>
         /// Builds SQL scripts from the current upd* staging tables:
         ///   OnPrem  — USE [WebUpdates], DELETE each upd / upd5 table, then this year/quarter's
         ///             tblLawUpdates rows, then INSERT all upd rows.
-        ///   OffPrem — the same for the upd8 / upd9 tables. Only when GenerateOffPremScript is on.
+        ///   OffPrem — the same for the upd8 / upd9 tables, which the hosted R8 / R9+ sites read.
         /// The tblLawUpdates rows are what tells clients which Year/Quarter they are getting.
         /// The files are saved to this deploy's Documents tree and the tree is
         /// refreshed on the client.
@@ -1303,7 +1296,7 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                 var quarterInt = ParseQuarterNumber(record.Quarter);
 
                 string onPremContent;
-                string offPremContent = "";
+                string offPremContent;
                 var lawUpdateRows = 0;
 
                 using (var conn = new SqlConnection(connStr))
@@ -1376,8 +1369,7 @@ namespace LawPortal.Web.Areas.Releases.Controllers
 
                     var sbOffPremDeletes = new System.Text.StringBuilder();
                     var sbOffPremData    = new System.Text.StringBuilder();
-                    if (GenerateOffPremScript)
-                        await BuildSections(offPremTables, sbOffPremDeletes, sbOffPremData);
+                    await BuildSections(offPremTables, sbOffPremDeletes, sbOffPremData);
 
                     // tblLawUpdates rows for this year/quarter — in both scripts. Clients take
                     // the release Year/Quarter from the newest row (highest LawUpdateId) for their
@@ -1419,8 +1411,7 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                         sbLawUpdates.AppendLine($"-- No tblLawUpdates rows for {record.Year} Q{quarterInt} yet (they are added by Push MDBs): clients will keep reporting the previous quarter.");
 
                     onPremContent  = "USE [WebUpdates]\nGO\n" + sbOnPremDeletes  + sbLawUpdates + sbOnPremData;
-                    if (GenerateOffPremScript)
-                        offPremContent = "USE [WebUpdates]\nGO\n" + sbOffPremDeletes + sbLawUpdates + sbOffPremData;
+                    offPremContent = "USE [WebUpdates]\nGO\n" + sbOffPremDeletes + sbLawUpdates + sbOffPremData;
                 } // close SQL connection before file I/O
 
                 // ── Save both scripts into this deploy's Documents tree ──
@@ -1448,9 +1439,11 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                 var onPremDocName  = DeduplicateScriptName(baseOnPrem,  existingNames);
                 var offPremDocName = DeduplicateScriptName(baseOffPrem, existingNames);
 
-                var scripts = new List<(string DocName, string Content)> { (onPremDocName, onPremContent) };
-                if (GenerateOffPremScript)
-                    scripts.Add((offPremDocName, offPremContent));
+                var scripts = new List<(string DocName, string Content)>
+                {
+                    (onPremDocName, onPremContent),
+                    (offPremDocName, offPremContent)
+                };
 
                 var savedFiles = new List<object>();
                 foreach (var (docName, content) in scripts)
@@ -1495,9 +1488,7 @@ namespace LawPortal.Web.Areas.Releases.Controllers
                     savedFiles.Add(new { fileName = docFile.UserFileName, fileId = docFile.FileId });
                 }
 
-                var scriptMsg = GenerateOffPremScript
-                    ? $"Scripts generated: {onPremDocName}.sql and {offPremDocName}.sql"
-                    : $"Script generated: {onPremDocName}.sql";
+                var scriptMsg = $"Scripts generated: {onPremDocName}.sql and {offPremDocName}.sql";
                 if (lawUpdateRows == 0)
                     scriptMsg += $" Warning: no tblLawUpdates rows for {record.Year} Q{quarterInt} yet - push the MDBs first, then generate the script again, or clients will keep reporting the previous quarter.";
                 await WriteDeployLog(id, "GenerateScript", "Success", scriptMsg);
